@@ -28,6 +28,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [])
         self.cmd()
         self.cmd("--check")
+        self.assertTrue((self.dest/"scripts/audit_mac.py").is_file())
+        self.assertTrue((self.dest/"references/existing.md").is_file())
         self.assertIn("文件一致",self.cmd())
         self.assertFalse((self.home/".safeclaude").exists())
         self.assertTrue((self.dest/"SKILL.md").is_file())
@@ -42,6 +44,7 @@ class InstallTest(unittest.TestCase):
         (self.dest/"local.txt").write_text("keep")
         self.cmd(rc=1)
         self.cmd("--disable",rc=1)
+        self.cmd("--upgrade",rc=1)
         self.assertEqual((self.dest/"local.txt").read_text(),"keep")
 
     def test_refuse_edits(self):
@@ -49,6 +52,7 @@ class InstallTest(unittest.TestCase):
         (self.dest/"scripts/safeclaude.py").write_text("local edits")
         self.cmd(rc=1)
         self.cmd("--disable",rc=1)
+        self.cmd("--upgrade",rc=1)
         self.assertEqual((self.dest/"scripts/safeclaude.py").read_text(),"local edits")
 
     def test_symlink(self):

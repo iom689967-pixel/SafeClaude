@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install SafeClaude locally from an extracted source tree. No network calls."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -10,8 +11,19 @@ import tempfile
 import uuid
 
 SOURCE = Path(__file__).resolve().parent / "skills" / "safeclaude"
-FILES = ("SKILL.md", "agents/openai.yaml", "references/checks.md",
+FIRST = ("SKILL.md", "agents/openai.yaml", "references/checks.md",
          "scripts/safeclaude.py", "scripts/verge.js")
+
+
+FILES = FIRST + ("scripts/audit_mac.py", "references/existing.md")
+# Upgrade only the exact unedited first public package. Never replace user additions.
+FIRST_DIGESTS = (
+    "095d2d91f8e1fc0c48aaeebf0c48ab5b016d2915b4b8665baf94738dcc9d6004",
+    "260d1325f2d1e026af7aff166a51fa3b8320949434483638645c349ad8be7ee6",
+    "b12dc29149924fa9d1d4706592bed32edcf6c54a545c159fa0b8293c2cdeb5e4",
+    "2aefa80f3a20361432da8c8769b7d30725347b9003fd51742d94a8694b57558c",
+    "104c3b22f43faa653b317a8b3caa6a932bfaa5532b37ae1194973d61ada5dbb9",
+)
 
 
 def refuse(condition):
@@ -31,12 +43,16 @@ def check_dir(path):
 
 
 def collect(folder, installed=False):
+    items = FILES
     if installed:
         check_dir(folder)
-        refuse(set(str(f.relative_to(folder).as_posix()) for f in folder.rglob("*")
-                   if f.is_symlink() or not f.is_dir()) != set(FILES))
+        files = set(f.relative_to(folder).as_posix() for f in folder.rglob("*")
+                    if f.is_symlink() or not f.is_dir())
+        if files == set(FIRST):
+            items = FIRST
+        refuse(files != set(items))
     data = {}
-    for item in FILES:
+    for item in items:
         p = folder / item
         refuse(folder.is_symlink() or p.parent.is_symlink() or not stat.S_ISREG(p.lstat().st_mode)
                or p.stat().st_size > 256000)
@@ -51,6 +67,7 @@ def main():
     cli = argparse.ArgumentParser(description="安装、检查或停用 SafeClaude，不联网，不改代理。")
     cli.add_argument("--target", choices=("claude", "codex"), default="claude")
     opt = cli.add_mutually_exclusive_group()
+    opt.add_argument("--upgrade", action="store_true", help="仅从未改动的 0.1.0 升级，保留旧版")
     opt.add_argument("--check", action="store_true", help="只对比已安装文件")
     opt.add_argument("--disable", action="store_true", help="将现有安装移入个人归档")
     args = cli.parse_args()
@@ -62,24 +79,29 @@ def main():
     for path in (base, skills):
         if exists(path):
             check_dir(path)
-        elif not (args.check or args.disable):
+        elif not (args.check or args.disable or args.upgrade):
             path.mkdir(mode=0o700)
         else:
             sys.exit("当前目标尚未安装。")
+    previous = None
     if exists(dest):
         saved = collect(dest, True)
-        if saved != data:
-            sys.exit("已有同名目录，文件与本版不同。请先保留并移出原目录，未覆盖。")
-        if args.disable:
-            archive = base / "safeclaude-archive"
-            archive.mkdir(mode=0o700, exist_ok=True)
-            check_dir(archive)
-            dest.rename(archive / uuid.uuid4().hex)
-            print("已停用并保留归档。独立启动入口、浏览器资料和运行中的会话均未改变。")
-        else:
+        is_first = set(saved) == set(FIRST) and tuple(
+            hashlib.sha256(saved[name]).hexdigest() for name in FIRST) == FIRST_DIGESTS
+        if saved != data and not (args.upgrade and is_first):
+            sys.exit("已有同名目录且文件不同。原版 0.1.0 可加 --upgrade。手工修改须先保留，未覆盖。")
+        if saved == data and not args.disable:
             print("本版已安装，文件一致。")
-        return
-    if args.check or args.disable:
+            return
+        archive = base / "safeclaude-archive"
+        archive.mkdir(mode=0o700, exist_ok=True)
+        check_dir(archive)
+        previous = archive / uuid.uuid4().hex
+        if args.disable:
+            dest.rename(previous)
+            print("已停用并保留归档。独立启动入口、浏览器资料和运行中的会话均未改变。")
+            return
+    elif args.check or args.disable or args.upgrade:
         sys.exit("当前目标尚未安装。")
     stage = Path(tempfile.mkdtemp(dir=base, prefix=".sc-install-"))
     try:
@@ -89,8 +111,17 @@ def main():
             dst.write_bytes(payload)
             if os.name != "nt":
                 dst.chmod(0o600)
-        refuse(collect(stage, True) != data or exists(dest))
-        stage.rename(dest)
+        refuse(collect(stage, True) != data)
+        if previous:
+            refuse(collect(dest, True) != saved or exists(previous))
+            dest.rename(previous)
+        try:
+            refuse(exists(dest))
+            stage.rename(dest)
+        except BaseException:
+            if previous and not exists(dest):
+                previous.rename(dest)
+            raise
     finally:
         if exists(stage):
             shutil.rmtree(stage)

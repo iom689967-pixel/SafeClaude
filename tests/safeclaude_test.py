@@ -1,4 +1,7 @@
 """Offline integration tests. No real proxies, accounts, or remote services."""
+import asyncio
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -271,6 +274,139 @@ printf '%s\\n' "$https_proxy" "$HTTP_PROXY" "$no_proxy" "$ALL_PROXY" "$@" > "$HO
         (self.root/".updating").mkdir()
         self.deploy(self.b,rc=1)
         self.run_sc("start","code",code=1)
+
+    def guarded(self, kind="code", rc=0):
+        return self.run_sc("apply", kind, "--port", self.a, "--guard", "--confirm", code=rc)
+
+    def test_dry_run_and_loopback_drill(self):
+        before = [len(s.events) for s in self.servers]
+        self.assertIn("运行中守护",self.run_sc("plan","code","--port",self.a,"--guard"))
+        self.run_sc("apply","web","--port",self.a,"--guard",code=2)
+        self.run_sc("setup",stdin="4\n"+self.a+"\nno\n")
+        self.assertIn("模拟通过",self.run_sc("guard-test"))
+        self.assertEqual(before,[len(s.events) for s in self.servers])
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.mark.exists())
+
+    def test_guard_downgrade_and_rollback(self):
+        self.deploy(self.a)
+        profile=self.root/"code/profile.json"
+        original=profile.read_bytes()
+        self.guarded()
+        self.assertTrue(json.loads(profile.read_text())["guard"])
+        self.assertIn("无需重写",self.guarded())
+        self.assertIn("运行中守护",self.run_sc("doctor"))
+        self.assertIn("拒绝覆盖",self.deploy(self.a,rc=1))
+        self.assertIn("运行中守护",self.run_sc("verify","code"))
+        self.assertIn("仅启动预检",self.run_sc("rollback","code","--confirm"))
+        self.assertEqual(original,profile.read_bytes())
+        self.run_sc("verify","code")
+        self.assertFalse(self.mark.exists())
+
+    def test_guard_start_rejects_bad_tls_and_bad_upstream(self):
+        self.guarded()
+        good=self.env.pop("SSL_CERT_FILE")
+        self.run_sc("start","code",code=1)
+        self.env["SSL_CERT_FILE"]=good
+        self.servers[0].reject=True
+        try:
+            self.run_sc(exe=self.root/"code/start.command",code=1)
+            self.guarded(rc=1)
+        finally:
+            self.servers[0].reject=False
+        self.assertFalse(self.mark.exists())
+
+    def test_guard_setup_and_launcher(self):
+        for choice,kind in [("3","code"),("4","web")]:
+            self.run_sc("setup",stdin=choice+"\n"+self.a+"\nyes\n")
+            self.run_sc(exe=self.root/kind/"start.command")
+            marker=self.mark.read_text()
+            self.assertNotIn("http://127.0.0.1:"+self.a+"\n",marker)
+            if kind=="code":
+                self.assertTrue(marker.startswith("http://127.0.0.1:"))
+                self.assertEqual(marker.splitlines()[0],marker.splitlines()[1])
+                self.assertNotIn("private-hint",marker)
+            else:
+                self.assertIn("--proxy-server=http://127.0.0.1:",marker)
+                self.assertIn("--user-data-dir="+str(self.root/("web-guard-data-"+self.a)),marker)
+                self.assertFalse((self.root/("web-data-"+self.a)).exists())
+            self.run_sc("rollback",kind,"--confirm")
+            self.assertFalse((self.root/kind).exists())
+
+    def test_guard_forbidden_requests(self):
+        for target in ("api.anthropic.com:443","CLAUDE.AI:443","app.claude.com:443",
+                       "a.b.claudeusercontent.com:443"):
+            self.assertEqual(sc.approved_connect(("CONNECT "+target+" HTTP/1.1\r\n\r\n").encode()),
+                             target.lower())
+        for request in ("GET https://claude.ai/ HTTP/1.1","CONNECT claude.ai:80 HTTP/1.1",
+                        "CONNECT xclaude.ai:443 HTTP/1.1","CONNECT x..claude.com:443 HTTP/1.1",
+                        "CONNECT example.invalid:443 HTTP/1.1","CONNECT 127.0.0.1:443 HTTP/1.1",
+                        "CONNECT claude.ai:443 HTTP/1.1\r\nHost: other.invalid",
+                        "CONNECT claude.ai:443 HTTP/1.1\r\nProxy-Authorization: private-hint",
+                        "CONNECT claude.ai:443 HTTP/1.1\r\nTransfer-Encoding: chunked"):
+            self.assertIsNone(sc.approved_connect((request+"\r\n\r\n").encode()))
+
+    def test_guard_forbidden_host_never_reaches_proxy(self):
+        async def exercise():
+            async with sc.SessionGate(int(self.a)) as gate:
+                reader,writer=await asyncio.open_connection("127.0.0.1",gate.port)
+                writer.write(b"CONNECT other.invalid:443 HTTP/1.1\r\n\r\n")
+                await writer.drain()
+                self.assertIn(b"403",await reader.read())
+                writer.close()
+                self.assertFalse(gate.blocked.is_set())
+        count=len(self.servers[0].events)
+        asyncio.run(asyncio.wait_for(exercise(),4))
+        self.assertEqual(count,len(self.servers[0].events))
+
+    def test_guard_periodic_fault(self):
+        async def exercise():
+            async with sc.SessionGate(int(self.a)) as gate:
+                await gate.check("code")
+                self.servers[0].reject=True
+                child=mock.Mock()
+                child.poll.return_value=None
+                task=asyncio.create_task(sc.supervise("code",gate,child,interval=0.05))
+                await asyncio.wait_for(gate.blocked.wait(),4)
+                self.servers[0].reject=False
+                n=len(self.servers[0].events)
+                await asyncio.sleep(.35)
+                self.assertEqual(n,len(self.servers[0].events))
+                self.assertTrue(gate.blocked.is_set())
+                self.assertFalse(task.done())
+                child.terminate.assert_not_called()
+                child.kill.assert_not_called()
+                child.poll.return_value=0
+                self.assertEqual(await asyncio.wait_for(task,2),1)
+        output=io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output),mock.patch.dict(os.environ,self.env,clear=True):
+                asyncio.run(asyncio.wait_for(exercise(),8))
+        finally:
+            self.servers[0].reject=False
+        self.assertEqual(output.getvalue().count("已阻断"),1)
+
+    def test_guard_real_child_and_tunnel(self):
+        self.guarded()
+        app=self.home/".local/bin/claude"
+        app.write_text("#!"+sys.executable+"\n"+r'''
+import os, socket, ssl, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+proxy=urlsplit(os.environ["HTTPS_PROXY"])
+assert proxy.hostname=="127.0.0.1"
+target="api.anthropic.com"
+with socket.create_connection(("127.0.0.1",proxy.port),timeout=3) as conn:
+    conn.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\nX-Dummy: private-hint\r\n\r\n")
+    assert conn.recv(256).startswith(b"HTTP/1.1 200 ")
+    with ssl.create_default_context().wrap_socket(conn,server_hostname=target):
+        Path.home().joinpath("marker").write_text("connected")
+sys.exit(7)
+''')
+        before=len(self.servers[0].events)
+        self.run_sc(exe=self.root/"code/start.command",code=7)
+        self.assertEqual(self.mark.read_text(),"connected")
+        self.assertEqual(self.servers[0].events[before:],[b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"]*2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

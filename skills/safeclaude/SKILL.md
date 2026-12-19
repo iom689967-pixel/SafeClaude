@@ -1,11 +1,21 @@
 ---
 name: safeclaude
-description: "SafeClaude 本地网络部署与验收。用户想复现 Claude 使用环境、把 Claude Code 或网页与日常代理分开、检查本地 HTTP 代理冲突、生成 Clash Verge Rev 测试配置、验证启动拦截或撤回 SafeClaude 配置时使用。适用于 macOS、Linux 及原生 Windows 的本地会话。"
+description: "SafeClaude 本地网络提取、部署与验收。已有 Mac 网络配置、只读复核、检查串线或重复部署、提取脱敏使用方法、询问防封时优先核实当前状态。用户想复现 Claude 使用环境、把 Claude Code 或网页与日常代理分开、检查本地 HTTP 代理冲突、生成 Clash Verge Rev 测试配置、验证启动拦截、运行中守护、断网模拟或撤回 SafeClaude 配置时使用。适用于 macOS、Linux 及原生 Windows 的本地会话。"
 ---
 
 # SafeClaude
 
 先检查再部署。以目标电脑上的实际结果为准。仅用于获授权并受支持的环境。不得规避地区、账号或组织限制，不预测封号，不收集登录凭据。不要调用模型或代发消息。
+
+## 仅做模拟演练
+
+用户只想演练断线、试一下守护或确认它能否工作时，直接在脚本所在技能目录执行 `python3 -I -B scripts/safeclaude.py guard-test`（Windows 用 `py -3 -I -B`）。只在回环地址模拟，不需要原始配置、应用、代理或账号。报告模拟范围后停止。不要走现场复核、打开向导或要求提供端口。用户明确想验证真实应用时，模拟结果不能替代实测。
+
+## 已有环境优先
+
+用户只想查看、已经配好、想提取经验或担心重复部署时，先读 [已有环境复核](references/existing.md)。若有明确指定的 Mac 且已授权，只运行 `python3 -I -B "本技能目录/scripts/audit_mac.py"`，无需端口参数。把路径换成 [只读脚本](scripts/audit_mac.py) 的实际绝对路径。仅采集当下的静态配置与可见连接线索。不上报真实配置，不触发联网探测，不运行部署向导。
+
+分别标注本人、客户、测试副本和历史记录。只用本机证据判断本机，无法连接时先写出历史方法与未确认项。保留用户已有的受控入口和守护机制，不自动叠加代理。只读任务在此结束。明确要求新部署时才继续下方流程。
 
 ## 先选执行位置
 
@@ -13,9 +23,15 @@ description: "SafeClaude 本地网络部署与验收。用户想复现 Claude �
 - 脚本路径是本文件所在目录的 [scripts/safeclaude.py](scripts/safeclaude.py)。在 Claude Code 可用 `${CLAUDE_SKILL_DIR}`。在其他宿主用实际资源目录的绝对路径。调用时路径加引号，不把用户输入当 shell 命令。以下用 SC 代指 `python3 -I -B "脚本绝对路径"`，Windows 用 `py -3 -I -B`。需 Python 3.9+，仅用标准库，不用管理员权限。
 - 先执行 `SC doctor`。只读、离线、不回显地址。若只问检查、原理或可行性，到相应范围就停。用户未指定目标且无法推断时，一次问清用终端、网页版或 Desktop，以及已有的可信本机 HTTP 端口。禁止扫描端口、读取密码或输出原始配置。
 
+## 选择保护方式
+
+普通模式仅做启动预检。用户要求运行中保护、故障时断开连接或模拟测试时，先读[会话守护](references/checks.md#会话守护)。演练按前述专门流程执行。
+
+对新部署且明确要运行中保护的 code 或 web，在下方 plan 和 apply 命令同时追加 `--guard`。先说明域名范围、每 30 秒经代理联网复核、可能中断工作和需要手动重启。只有获授权后才部署。保留守护终端。切勿把守护自动切回普通模式。已有受控启动器、代理例外或守护时，先复核差异，不自动叠加。Desktop 不使用这个模块。
+
 ## 按目标执行
 
-1. 终端选 `code`，独立 Chrome、Chromium 或 Edge 选 `web`。二者分别处理。Desktop、缺专用入口、需要复核九项结果时先读 [验收与可选配置](references/checks.md)。Desktop 仅提供 macOS 试验规则，无原生客户端。没有可用入口时先报告缺口，不擅自使用日常代理。
+1. 终端选 `code`，独立 Chrome、Chromium 或 Edge 选 `web`。二者分别处理。Desktop、缺专用入口、需要复核九项结果时先读 [验收与可选配置](references/checks.md)。本工具不提供 Desktop 会话守护，只有 macOS 实验规则。没有可用入口时先报告缺口，不擅自使用日常代理。
 2. 用 `SC plan code --port 18791` 预览。将示例入口和端口替换为已确认的值，只接受 1024–65535 的本机端口。已确认环境里的唯一 HTTP 代理正是指定入口时可用 `--port env`。不得仅据候选存在自动选用。不要在聊天中索取 URL、密码或令牌。
 3. 说明将新建或替换的入口、应用范围和网络动作。每次 apply、verify、start 只经指定回环端口向 code 的 api.anthropic.com 或 web 的 claude.ai 做 CONNECT 和 TLS 检查。代理能看到目标域名。启动后应用会正常联网。Code 的子进程可能继承变量，Web 会创建单独浏览器资料。尊重受管网络策略。只有用户明确授权这些改动后才执行 `SC apply code --port 18791 --confirm`。只改 `~/.safeclaude/`，不改全局网络或 Claude 原配置。
 4. apply 成功已做连接预检和落盘校验。需要复核已有入口时执行 `SC verify code`。失败时停止并解释错误，不关闭证书验证、不切直连、不私自重配。只在用户明确要求启动时执行 `SC start code` 或 `SC start web`。不要从正在运行的 Claude Code 嵌套开启交互式 Code。给出独立终端的启动入口，macOS/Linux 为 `~/.safeclaude/code/start.command`，Windows 为 `%USERPROFILE%\.safeclaude\code\start.cmd`。网页用 web 替代 code。直接打开原应用不经过这些检查。

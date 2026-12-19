@@ -6,6 +6,8 @@ Claude 安全使用实战指南｜网络隔离 · 独立出口 · 断网保护 �
 
 ## 试用 SafeClaude Skill
 
+**Mac 上已经配置好？** [只读核对现有环境](docs/skill.md#已有配置的-mac先只读复核)，无需安装或重新部署。查看终端、桌面和独立浏览器的配置线索，保留现有守护和日常网络。
+
 给 Claude Code 和网页版分别建立启动入口。你提供已获授权的本机 HTTP 代理端口，工具负责预检、生成启动文件和回滚。日常系统代理保持原样。
 
 **[下载安装与使用说明](docs/skill.md)** · [下载项目 ZIP](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip) · [查看源码](skills/safeclaude/SKILL.md)
@@ -16,7 +18,13 @@ Claude 安全使用实战指南｜网络隔离 · 独立出口 · 断网保护 �
 python3 -I -B skills/safeclaude/scripts/safeclaude.py setup
 ```
 
-需要 Python 3.9+。首版已通过 Linux 模拟测试，Mac 和 Windows 待实机验证。启动前连通性检查不覆盖运行中的断网保护。
+需要 Python 3.9+。向导选 1、2 只做启动预检，选 3、4 增加[会话守护](docs/skill.md#会话守护)。守护每轮间隔约 30 秒，检查失败会断开经该入口的连接。它只管经过该入口的 TCP 隧道，不能保证系统全局断网或账号状态。
+
+**想先看故障时会怎样？** 运行下面的命令即可在本机模拟拒绝、断开和恢复。不需要代理、账号或安装，不会启动应用。
+
+```sh
+python3 -I -B skills/safeclaude/scripts/safeclaude.py guard-test
+```
 
 ## 切换 Clash 节点后，Claude 还走原来的出口吗？
 

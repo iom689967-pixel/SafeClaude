@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """SafeClaude | Local launch profiles. Python 3.9+, no third-party packages."""
 import argparse
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -10,15 +11,17 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import uuid
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOME = Path.home()
 ROOT = HOME / ".safeclaude"
 WIN = os.name == "nt"
@@ -186,6 +189,272 @@ def probe(kind, port):
         raise Stop(stage) from None
 
 
+# Only the explicitly selected local proxy can receive outbound TCP connections.
+# The app owns its TLS session. Never parse or persist application traffic.
+GUARD_DOMAINS = ("claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com")
+GUARD_INTERVAL = 30
+GUARD_LIMIT = 64
+LEGACY_HASH = "2aefa80f3a20361432da8c8769b7d30725347b9003fd51742d94a8694b57558c"
+
+
+def approved_connect(header):
+    """Return a canonical destination or deny it. Never forward client headers."""
+    if len(header) > 16384 or not header.endswith(b"\r\n\r\n"):
+        return None
+    lines = header[:-4].split(b"\r\n")
+    found = re.fullmatch(rb"CONNECT ([A-Za-z0-9.-]{1,253}):443 HTTP/1\.[01]", lines[0])
+    if not found:
+        return None
+    host = found[1].decode("ascii").lower()
+    if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+               for part in host.split(".")):
+        return None
+    if not any(host == base or host.endswith("." + base) for base in GUARD_DOMAINS):
+        return None
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if (not sep or not re.fullmatch(rb"[A-Za-z0-9_-]+", name) or
+                name.lower() in (b"proxy-authorization", b"content-length", b"transfer-encoding")):
+            return None
+        if name.lower() == b"host" and value.strip().lower() not in (host.encode(), (host+":443").encode()):
+            return None
+    return host + ":443"
+
+
+class SessionGate:
+    """One disposable listener for one supervised session. A fault latches it shut."""
+    def __init__(self, port):
+        need(port_ok(port), "守护需要已确认的本地 HTTP 入口。")
+        self.upstream = port
+        self.server = None
+        self.blocked = asyncio.Event()
+        self.sockets = set()
+        self.tasks = set()
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self.accept, "127.0.0.1", 0, limit=16384,
+                                                 reuse_address=False, backlog=GUARD_LIMIT)
+        self.port = self.server.sockets[0].getsockname()[1]
+        if self.port == self.upstream or not port_ok(self.port):
+            self.server.close()
+            await self.server.wait_closed()
+            raise Stop("临时入口冲突，已停止。")
+        return self
+
+    async def __aexit__(self, *exc):
+        self.trip()
+        self.server.close()
+        await self.server.wait_closed()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def trip(self):
+        # Keep the port reserved while the child lives. Never reopen on recovery.
+        self.blocked.set()
+        for stream in tuple(self.sockets):
+            stream.transport.abort()
+        for task in tuple(self.tasks):
+            if task is not asyncio.current_task():
+                task.cancel()
+
+    def accept(self, reader, writer):
+        if self.blocked.is_set() or len(self.tasks) >= GUARD_LIMIT:
+            writer.transport.abort()
+            return
+        self.sockets.add(writer)
+        task = asyncio.create_task(self.session(reader, writer))
+        self.tasks.add(task)
+
+        def completed(done):
+            self.tasks.discard(done)
+            self.sockets.discard(writer)
+            writer.close()
+            if not done.cancelled() and done.exception() is not None:
+                self.trip()
+        task.add_done_callback(completed)
+
+    async def pump(self, src, dst):
+        while not self.blocked.is_set():
+            chunk = await src.read(65536)
+            if not chunk or self.blocked.is_set():
+                break
+            dst.write(chunk)
+            await dst.drain()
+
+    async def session(self, client, local):
+        peer = None
+        pumps = []
+        try:
+            try:
+                header = await asyncio.wait_for(client.readuntil(b"\r\n\r\n"), 4)
+            except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+                return
+            target = approved_connect(header)
+            del header
+            if not target:
+                local.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                await local.drain()
+                return
+            if self.blocked.is_set():
+                return
+            try:
+                remote, peer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", self.upstream, limit=16384), 2)
+                self.sockets.add(peer)
+                if self.blocked.is_set():
+                    return
+                peer.write(("CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n").encode("ascii"))
+                await asyncio.wait_for(peer.drain(), 2)
+                reply = await asyncio.wait_for(remote.readuntil(b"\r\n\r\n"), 4)
+                if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", reply.split(b"\r\n", 1)[0]):
+                    self.trip()
+                    return
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                self.trip()
+                return
+            if self.blocked.is_set():
+                return
+            local.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await local.drain()
+            pumps = [asyncio.create_task(self.pump(client, peer)),
+                     asyncio.create_task(self.pump(remote, local))]
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            if peer:
+                self.sockets.discard(peer)
+                peer.close()
+            for task in pumps:
+                task.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
+
+    async def check(self, kind):
+        try:
+            need(not self.blocked.is_set(), "本次守护已停止转发。")
+            await asyncio.wait_for(asyncio.to_thread(probe, kind, self.port), 9)
+            need(not self.blocked.is_set(), "守护检查过程中连接失败。")
+        except Exception:
+            self.trip()
+            raise Stop("守护入口未通过 CONNECT 或 TLS 复查，已停止转发。") from None
+
+
+async def guard_preflight(kind, port):
+    async with SessionGate(port) as gate:
+        await gate.check(kind)
+
+
+def preflight(kind, port, guard):
+    if guard:
+        asyncio.run(guard_preflight(kind, port))
+    else:
+        probe(kind, port)
+
+
+async def supervise(kind, gate, child, interval=GUARD_INTERVAL):
+    """Leave the application alive so the user can save work. Never kill other processes."""
+    deadline = time.monotonic() + interval
+    notified = False
+    while child.poll() is None:
+        if gate.blocked.is_set():
+            if not notified:
+                print("守护已阻断本入口的新旧连接。请保存工作并退出，修复后从专用入口重新启动。", flush=True)
+                notified = True
+        elif time.monotonic() >= deadline:
+            try:
+                await gate.check(kind)
+            except Stop:
+                gate.trip()
+            deadline = time.monotonic() + interval
+            continue
+        await asyncio.sleep(0.2)
+    return 1 if gate.blocked.is_set() else child.returncode
+
+
+async def guarded_start(kind, cfg):
+    async with SessionGate(cfg["port"]) as gate:
+        await gate.check(kind)
+        unchanged(kind, cfg)
+        args, env = application(kind, cfg, gate.port)
+        print("守护入口已通过 CONNECT 和 TLS，运行中每 30 秒复查。请保留此终端。", flush=True)
+        child = subprocess.Popen(args, env=env)
+        # Ctrl+C belongs to the foreground application, not to the gate.
+        original = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            return await supervise(kind, gate, child)
+        finally:
+            signal.signal(signal.SIGINT, original)
+
+
+async def guard_test():
+    """Loopback-only fault drill. No application, external server, proxy or files."""
+    header = b"CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"
+    hits = []
+    reject = asyncio.Event()
+    failed = "模拟守护演练未通过，请检查本机回环权限。"
+
+    async def fixture(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            hits.append(True)
+            if reject.is_set():
+                writer.write(b"HTTP/1.1 503 Unavailable\r\n\r\n")
+            else:
+                writer.write(b"HTTP/1.1 200 OK\r\n\r\n")
+                await writer.drain()
+                writer.write(await reader.readexactly(2))
+                await writer.drain()
+                await reader.read(1)
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    async def attempt(port, expect_ok):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(header)
+            await writer.drain()
+            if expect_ok:
+                need((await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200 "), failed)
+                writer.write(b"ok")
+                await writer.drain()
+                need(await reader.readexactly(2) == b"ok", failed)
+                return reader, writer
+            need(not await reader.read(1), failed)
+        except (ConnectionResetError, BrokenPipeError):
+            need(not expect_ok, failed)
+        finally:
+            if not expect_ok:
+                writer.close()
+
+    async with await asyncio.start_server(fixture, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with SessionGate(port) as gate:
+            conn, holder = await attempt(gate.port, True)
+            try:
+                reject.set()
+                await attempt(gate.port, False)
+                need(gate.blocked.is_set(), failed)
+                try:
+                    need(not await conn.read(1), failed)
+                except ConnectionResetError:
+                    pass
+                reject.clear()
+                await attempt(gate.port, False)
+                need(len(hits) == 2, failed)
+            finally:
+                holder.close()
+        async with SessionGate(port) as fresh:
+            _, holder = await attempt(fresh.port, True)
+            holder.close()
+            need(len(hits) == 3, failed)
+    print("本机模拟通过 · 正常传输、上游拒绝后关闭旧连接、拒绝新连接、重建入口恢复。")
+    print("仅用回环替身，未访问外网、验证真实证书或启动应用。")
+
+
+
 def env_for(port):
     env = {k: v for k, v in os.environ.items() if k.lower() not in VARS}
     for key in ("http_proxy", "https_proxy", "no_proxy"):
@@ -220,6 +489,8 @@ def snapshot(path, kind):
     raw = read_reg(path / "profile.json", 16384)
     obj = json.loads(raw)
     need(isinstance(obj, dict) and obj.get("kind") == kind and obj.get("schema") == 1
+         and type(obj.get("guard", False)) is bool
+         and ("guard" in obj or obj.get("runner") == LEGACY_HASH)
          and port_ok(obj.get("port")) and isinstance(obj.get("bin"), str)
          and isinstance(obj.get("python"), str)
          and re.fullmatch(r"(?:[0-9a-f]{32})?", str(obj.get("prev")))
@@ -294,16 +565,23 @@ def check_app(kind, binary):
         need(Path(binary).name.lower() == "claude.exe", "仅支持原生 Claude Code。")
 
 
-def apply(kind, port):
+def require_mode(old, guard):
+    need(not (old and old.get("guard") and not guard),
+         "现有入口已启用守护，拒绝覆盖为普通模式。请保留 --guard 或保存工作后明确撤回。")
+
+
+def apply(kind, port, guard=False):
     binary = program(kind)
     check_app(kind, binary)
-    active(kind)
-    probe(kind, port)
+    initial = active(kind)
+    require_mode(initial, guard)
+    preflight(kind, port, guard)
     source = Path(__file__).read_bytes()
     row = dict(schema=1, kind=kind, port=port, bin=binary, python=sys.executable,
-               runner=digest(source), version=VERSION)
+               runner=digest(source), version=VERSION, guard=guard)
     with exclusive():
         old = active(kind)
+        need(old == initial, "预检期间入口发生变化，已取消。")
         if old and all(old.get(k) == v for k, v in row.items()):
             return "入口已一致，CONNECT 和 TLS 已复核，无需重写。"
         row["prev"] = uuid.uuid4().hex if old else ""
@@ -318,7 +596,8 @@ def apply(kind, port):
         finally:
             if present(temp):
                 shutil.rmtree(temp)
-    return f"已部署 ~/.safeclaude/{kind}/{START}，探针通过。尚未启动应用。"
+    mode = "运行中守护" if guard else "启动预检"
+    return f"已部署 ~/.safeclaude/{kind}/{START}，{mode}模式，探针通过。尚未启动应用。"
 
 
 def rollback(kind):
@@ -329,47 +608,71 @@ def rollback(kind):
         saved = ROOT / (".saved-" + old["prev"]) if old["prev"] else None
         previous = snapshot(saved, kind) if saved else None
         swap(kind, saved, ROOT / (".retired-" + uuid.uuid4().hex), previous)
-    return ("已恢复上版入口，使用前请重新验证。" if previous else "已停用首版入口。") + \
+    restored = "运行中守护" if previous and previous.get("guard") else "仅启动预检"
+    return ("已恢复上版入口（"+restored+"），使用前请重新验证。" if previous else "已停用首版入口。") + \
            "已归档文件，未删除浏览器资料，也未终止已有会话。"
 
 
-def verify(kind):
+def unchanged(kind, config):
+    need(active(kind) == config and not present(ROOT / ".updating"), "验证期间配置变更，请重试。")
+
+
+def compatible(config):
+    return config["runner"] == digest(Path(__file__).read_bytes()) or (
+        config["runner"] == LEGACY_HASH and config.get("version") == "0.1.0" and "guard" not in config)
+
+
+def verify(kind, launching=False):
     config = active(kind)
     need(config, "没有已部署的入口，请先执行 plan。")
     check_app(kind, config["bin"])
     need(Path(config["python"]).is_file() and os.access(config["python"], os.X_OK)
          and os.access(ROOT / kind / START, os.X_OK),
          "启动入口或解释器不可用，请重新部署。")
-    need(config["runner"] == digest(Path(__file__).read_bytes()), "工具版本已变化，请重新部署。")
-    probe(kind, config["port"])
-    need(active(kind) == config and not present(ROOT / ".updating"), "验证期间配置变更，请重试。")
+    need(compatible(config), "工具版本已变化，请重新部署。")
+    if not (launching and config.get("guard")):
+        preflight(kind, config["port"], config.get("guard", False))
+    unchanged(kind, config)
     return config
 
 
-def start(kind):
-    cfg = verify(kind)
-    binary, port = cfg["bin"], cfg["port"]
+def application(kind, cfg, port):
+    binary = cfg["bin"]
     args = [binary]
     env = dict(os.environ)
     if kind == "code":
         need(not os.getenv("CLAUDECODE"), "请从独立终端启动，避免嵌套 Claude Code 会话。")
         env = env_for(port)
     else:
-        profile = ROOT / ("web-data-" + str(port))
+        prefix = "web-guard-data-" if cfg.get("guard") else "web-data-"
+        profile = ROOT / (prefix + str(cfg["port"]))
         private_dir(profile, create=True)
         need(not any(present(profile / n) for n in ("SingletonLock", "lockfile")),
              "请先退出专用浏览器并确认已关闭，勿删除锁文件。")
         args += ["--user-data-dir=" + str(profile), f"--proxy-server=http://127.0.0.1:{port}",
                  "--no-first-run", "--no-default-browser-check", "https://claude.ai/"]
+    return args, env
+
+
+def start(kind):
+    if kind == "code":
+        need(not os.getenv("CLAUDECODE"), "请从独立终端启动，避免嵌套 Claude Code 会话。")
+    cfg = verify(kind, launching=True)
+    if cfg.get("guard"):
+        raise SystemExit(asyncio.run(guarded_start(kind, cfg)))
+    args, env = application(kind, cfg, cfg["port"])
     print("启动前 CONNECT 和 TLS 通过。应用路径及对话结果仍待核实。", flush=True)
-    os.execve(binary, args, env)
+    os.execve(cfg["bin"], args, env)
 
 
 def inspect(kind):
     try:
         cfg = active(kind)
-        return ("已配置" if cfg["runner"] == digest(Path(__file__).read_bytes())
-                else "入口版本与当前脚本不同") if cfg else "未配置"
+        if not cfg:
+            return "未配置"
+        if not compatible(cfg):
+            return "入口版本与当前脚本不同"
+        return "已配置（运行中守护，当前运行状态未测）" if cfg.get("guard") else "已配置（仅启动预检）"
     except (Stop, ValueError, OSError, TypeError):
         return "配置待检查"
 
@@ -389,12 +692,18 @@ def doctor():
     print("未验证外网或实际应用流量。不会自动修改已有应用、系统代理或订阅。")
 
 
-def plan(kind, port):
+def plan(kind, port, guard=False):
     old = active(kind)
+    require_mode(old, guard)
     print(f"{kind}  {'更新并备份' if old else '新建'} ~/.safeclaude/{kind}/{START}")
     print("仅使用已授权的本地 HTTP 端口。部署、验证和每次启动前通过它检查", HOST[kind], "的 CONNECT 与 TLS。")
     print("仅子进程及其继承者使用代理变量。" if kind == "code"
           else "首次启动创建独立浏览器资料目录。该浏览器的其他网页也可能使用此端口。")
+    if guard:
+        print("运行中守护 · 建立临时回环端口，仅接受指定域的 HTTPS 隧道。每 30 秒复查。")
+        print("故障将中断经此入口的连接，需重启恢复。第三方登录和工具可能受限，不影响外部会话。")
+    else:
+        print("仅启动预检，运行中不复查。")
     print("失败不尝试直连。可用 rollback 还原入口。当前尚未写入或联网。")
     need(port_ok(port), "需指定一个已确认归属的端口。")
     check_app(kind, program(kind))
@@ -420,17 +729,18 @@ def setup():
     doctor()
     print("本地向导 · 适用于已有可信 HTTP 入口的电脑。直接回车退出。")
     try:
-        kind = input("选择入口 [1] Claude Code   [2] 独立网页  ").strip()
-        if not kind:
+        choice = input("仅启动预检 [1] Claude Code [2] 独立网页\n加运行中守护 [3] Claude Code [4] 独立网页  ").strip()
+        if not choice:
             return
-        kind = {"1": "code", "2": "web"}.get(kind)
-        need(kind, "请选择 1 或 2。")
+        kind = {"1": "code", "2": "web", "3": "code", "4": "web"}.get(choice)
+        guard = choice in ("3","4")
+        need(kind, "请选择 1、2、3 或 4。")
         raw = input("已确认归属的本机 HTTP 端口号（不填密码或 URL）  ").strip()
         if not raw:
             return
         need(re.fullmatch("[0-9]{4,5}", raw) and port_ok(int(raw)), "请输入有效的本机端口号。")
         port = int(raw)
-        plan(kind, port)
+        plan(kind, port, guard)
         print("只继续处理本次选择。代理可看到目标域名。已有入口会备份，应用不会自动启动。")
         if input("确认使用该授权端口验证 TLS 并部署？输入 yes 继续  ").strip() != "yes":
             print("已取消，未写入、未联网。")
@@ -438,7 +748,7 @@ def setup():
     except (EOFError, KeyboardInterrupt):
         print("已取消，未写入、未联网。")
         return
-    print(apply(kind, port))
+    print(apply(kind, port, guard))
     print(f"在独立终端打开 ~/.safeclaude/{kind}/{START}。关闭应用后可用 rollback 撤回入口。")
 
 
@@ -446,13 +756,15 @@ def main():
     parser = Parser(description="SafeClaude · 默认仅在本机只读检查", allow_abbrev=False)
     commands = parser.add_subparsers(dest="op")
     for name, help_text in [("doctor", "只读检查"), ("setup", "本机交互向导"), ("plan", "离线预览"),
+                            ("guard-test", "回环模拟守护故障与恢复，不联网或启动应用"),
                             ("apply", "验证并部署"), ("verify", "验证已部署的入口"),
                             ("start", "复核后启动"), ("report", "生成九项报告底稿"),
                             ("rollback", "撤回上次部署")]:
         sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
-        if name not in ("doctor", "setup"):
+        if name not in ("doctor", "setup", "guard-test"):
             sub.add_argument("kind", choices=HOST)
         if name in ("plan", "apply"):
+            sub.add_argument("--guard", action="store_true", help="开启会话守护，复查失败时阻断该入口")
             sub.add_argument("--port", required=True, help="本机 HTTP 端口号，或 env 表示已确认的唯一环境端口")
         if name in ("apply", "rollback"):
             sub.add_argument("--confirm", action="store_true", required=True)
@@ -461,17 +773,20 @@ def main():
         doctor()
     elif opt.op == "setup":
         setup()
+    elif opt.op == "guard-test":
+        asyncio.run(asyncio.wait_for(guard_test(), 10))
     elif opt.op in ("plan", "apply"):
         port = local_env_port() if opt.port == "env" else (
             int(opt.port) if re.fullmatch("[0-9]{4,5}", opt.port) else None)
         need(port_ok(port), "端口无效或候选不唯一。请在本机确认独立 HTTP 入口，勿粘贴完整配置。")
         if opt.op == "plan":
-            plan(opt.kind, port)
+            plan(opt.kind, port, opt.guard)
         else:
-            print(apply(opt.kind, port))
+            print(apply(opt.kind, port, opt.guard))
     elif opt.op == "verify":
-        verify(opt.kind)
-        print("入口文件、CONNECT 与 TLS 通过，实际应用出口与运行中保护未测。")
+        cfg = verify(opt.kind)
+        mode = "运行中守护" if cfg.get("guard") else "仅启动预检"
+        print(mode + " · 入口文件、CONNECT 与 TLS 通过，实际应用出口与运行中保护未测。")
     elif opt.op == "start":
         start(opt.kind)
     elif opt.op == "rollback":
@@ -486,5 +801,5 @@ if __name__ == "__main__":
         main()
     except Stop as exc:
         sys.exit("已停止 · " + str(exc))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, asyncio.TimeoutError, EOFError):
         sys.exit("已停止 · 本机文件、权限或执行环境异常，请复核。未打印敏感路径。")
