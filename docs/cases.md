@@ -42,7 +42,7 @@
 
 ## 04　能编译的 Mac 原型离实际保护还有多远？
 
-**ClaudeRoute 原生原型 · 与上述守护脚本分开**
+**SafeClaude 原生原型 · 与上述守护脚本分开**
 
 早期原型基于 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge) 做过针对 macOS 的探索。历史记录到 ARM64 Debug 构建和临时签名为止。这里没有打包原型源码、安装程序或上游代码。
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
-<title>ClaudeRoute · 网络验收记录</title>
+<title>SafeClaude · 网络验收记录</title>
 <style>
 :root{--fg:#262720;--muted:#68695f;--line:#dedfd7;--soft:#f6f5ef;--accent:#b2451e;--good:#176b54;--fail:#aa322a;--card:#fffefa}
 *{box-sizing:border-box}body{margin:0;background:var(--soft);color:var(--fg);font:15px/1.65 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}button,select,textarea{font:inherit;color:inherit}button,select{cursor:pointer}button,select,textarea{border:1px solid #cfcec4;border-radius:8px;background:var(--card);padding:8px 14px}button:hover,select:hover{border-color:var(--accent)}button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #da8049;outline-offset:3px}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true],.main{background:var(--fg);color:white;border-color:var(--fg)}
@@ -15,7 +15,7 @@
 </style>
 </head>
 <body>
-<header><div class="wrap"><div class="brand"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#bd4b1e"/><path d="M8 24V11a4 4 0 014-4h10m-14 15 9-9h7" stroke="#fff9ef" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round"/><circle cx="8" cy="24" r="2.7" fill="#fff9ef"/><circle cx="23" cy="7" r="2.7" fill="#fff9ef"/><circle cx="24" cy="13" r="2.7" fill="#fff9ef"/></svg>ClaudeRoute</div><span class="quiet">离线记录　/　手动填写</span></div></header>
+<header><div class="wrap"><div class="brand"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#bd4b1e"/><path d="M8 24V11a4 4 0 014-4h10m-14 15 9-9h7" stroke="#fff9ef" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round"/><circle cx="8" cy="24" r="2.7" fill="#fff9ef"/><circle cx="23" cy="7" r="2.7" fill="#fff9ef"/><circle cx="24" cy="13" r="2.7" fill="#fff9ef"/></svg>SafeClaude</div><span class="quiet">离线记录　/　手动填写</span></div></header>
 <main class="wrap">
 <section class="heading"><div><h1>网络验收记录</h1><p class="intro">先确认哪条连接属于谁，再记录切换和断线时发生了什么。没有观察到的项目保留「未测」。</p></div></section>
 <noscript>请启用 JavaScript，或使用仓库内的 Markdown 空白表。</noscript>
@@ -113,7 +113,7 @@ function escapeNote(v){
 }
 function markdown(){
  const {n,label,hint}=overview(),demo=active===3,scope=scopes[active];
- const lines=['# ClaudeRoute · '+(demo?'示例报告 · Mac 桌面端':scope[1]),'',
+ const lines=['# SafeClaude · '+(demo?'示例报告 · Mac 桌面端':scope[1]),'',
  '说明：'+scope[2],'','**'+label+'**　通过 '+n.p+' · 失败 '+n.f+' · 未测 '+n.u+' · 跳过 '+n.s,'',hint,'',
  '| 观察项 | 结果 | 证据摘要或原因 |','| --- | --- | --- |'];
  records[active].forEach((r,i)=>lines.push('| '+no(i)+' '+questions[i][0]+' | '+labels[r.state]+' | '+(escapeNote(r.note)||(r.state==='u'?'—':'待补充'))+' |'));
@@ -124,7 +124,7 @@ $('preview').onclick=()=>{$('output').textContent=markdown();$('report').showMod
 $('close').onclick=()=>$('report').close();
 $('export').onclick=()=>{
  const url=URL.createObjectURL(new Blob([markdown()],{type:'text/markdown;charset=UTF-8'}));
- const a=node('a');a.href=url;a.download='clauderoute-report-'+scopes[active][0]+'.md';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+ const a=node('a');a.href=url;a.download='safeclaude-report-'+scopes[active][0]+'.md';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
  $('feedback').textContent='已请求下载，请检查浏览器的下载记录。';
 };
 draw();

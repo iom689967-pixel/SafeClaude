@@ -1,4 +1,8 @@
-# ClaudeRoute
+# SafeClaude
+
+**A Practical Guide to Using Claude Safely**
+
+Claude 安全使用实战指南｜网络隔离 · 独立出口 · 断网保护 · 环境检测
 
 **切换 Clash 节点后，Claude 还走原来的出口吗？**
 

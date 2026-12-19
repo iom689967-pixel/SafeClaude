@@ -25,7 +25,7 @@ const tabs=elements.tabs.children,items=()=>elements.items.children,
  note=(i,t)=>{let e=items()[i].children[1].children[2].children[1];e.value=t;e.oninput()},
  line=(id,txt)=>assert.equal(elements[id].textContent,txt);
 async function download(name){
- elements.export.click();assert.equal(downloaded,'clauderoute-report-'+name+'.md');assert.match(saved.type,/^text\/markdown/);
+ elements.export.click();assert.equal(downloaded,'safeclaude-report-'+name+'.md');assert.match(saved.type,/^text\/markdown/);
  elements.preview.click();assert(elements.report.open);const data=await saved.text();assert.equal(data,elements.output.textContent);elements.close.click();assert(!elements.report.open);
  assert.equal(data.split('\n').filter(e=>e.startsWith('| ')).length,11);return data
 }
