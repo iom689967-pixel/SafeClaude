@@ -1,0 +1,4 @@
+interface:
+  display_name: "SafeClaude"
+  short_description: "检查 Claude 本地网络，部署独立启动入口，验证连通性并还原配置"
+  default_prompt: "用 $safeclaude 在目标电脑检查 Claude 环境，给出可回滚的配置方案，先不要修改。"

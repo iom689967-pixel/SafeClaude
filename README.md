@@ -4,11 +4,25 @@
 
 Claude 安全使用实战指南｜网络隔离 · 独立出口 · 断网保护 · 环境检测
 
-**切换 Clash 节点后，Claude 还走原来的出口吗？**
+## 试用 SafeClaude Skill
+
+给 Claude Code 和网页版分别建立启动入口。你提供已获授权的本机 HTTP 代理端口，工具负责预检、生成启动文件和回滚。日常系统代理保持原样。
+
+**[下载安装与使用说明](docs/skill.md)** · [下载项目 ZIP](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip) · [查看源码](skills/safeclaude/SKILL.md)
+
+解压后在项目根目录执行 `python3 -I -B install.py`，然后在本机 Claude Code 新会话输入 `/safeclaude 检查环境`。还没法使用 Claude Code 时，直接运行下面的向导，确认前不会联网或修改配置。
+
+```sh
+python3 -I -B skills/safeclaude/scripts/safeclaude.py setup
+```
+
+需要 Python 3.9+。首版已通过 Linux 模拟测试，Mac 和 Windows 待实机验证。启动前连通性检查不覆盖运行中的断网保护。
+
+## 切换 Clash 节点后，Claude 还走原来的出口吗？
 
 我最早搜的是「Claude 防封」。折腾过独立浏览器、桌面端分流和终端代理之后，我更想把两个问题查清楚。**刚才那次请求是谁发的？专线断了，它有没有改走别的出口？**
 
-这里有 12 章中文教程、一份可离线填写的九项验收表，以及我在不同环境中留下的测试记录。
+项目还包括 12 章中文教程、一份可离线填写的九项验收表，以及我在不同环境中留下的测试记录。
 
 [从第一章开始](guide/01-story.md) · [查看真实报告](examples/desktop.md) · [导出报告的离线表](tools/checklist.html) · [网络架构图](docs/routes.md) · [常见问题](guide/12-faq.md) · [MIT](LICENSE)
 
@@ -38,7 +52,7 @@ Claude 安全使用实战指南｜网络隔离 · 独立出口 · 断网保护 �
 | 想知道故障后能不能继续传数据 | [停续租后，为什么又收到了 4.932 秒的数据？](guide/08-failure.md) |
 | 已经有 VPS，正在考虑加备用通道 | [切换了线路，最终出口也换了吗？](guide/09-backup.md) |
 
-## 第一次使用，先复盘，别急着断网
+## 第一次使用离线验收表
 
 1. 在 GitHub 首页选择 **Code → Download ZIP**。解压后，用浏览器打开 `tools/checklist.html`。GitHub 上点击 HTML 文件看到的是源码。也可以复制[空白 Markdown 表](examples/blank.md)。
 2. 点击「查看示例」，先看上面那次 Mac 的结果。然后选自己的入口，按[判定细则](docs/checks.md)填写。只用 A、B 等代号，不写真实地址。

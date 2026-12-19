@@ -30,3 +30,7 @@ backups/
 secrets/
 clauderoute-report-*.md
 safeclaude-report-*.md
+__pycache__/
+*.pyc
+.safeclaude/
+!skills/safeclaude/agents/openai.yaml
