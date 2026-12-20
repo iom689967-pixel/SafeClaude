@@ -4,27 +4,29 @@
 
 Claude 安全使用实战指南｜网络隔离 · 独立出口 · 断网保护 · 环境检测
 
-## 试用 SafeClaude Skill
+## 从这里开始 · v0.3.0
 
-**Mac 上已经配置好？** [只读核对现有环境](docs/skill.md#已有配置的-mac先只读复核)，无需安装或重新部署。查看终端、桌面和独立浏览器的配置线索，保留现有守护和日常网络。
+**[下载 ZIP](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip)**　·　[安装与升级](docs/skill.md)　·　[只读检查已有 Mac 配置](docs/skill.md#已有配置的-mac先只读复核)　·　[查看源码](skills/safeclaude/scripts/safeclaude.py)
 
-给 Claude Code 和网页版分别建立启动入口。你提供已获授权的本机 HTTP 代理端口，工具负责预检、生成启动文件和回滚。日常系统代理保持原样。
-
-**[下载安装与使用说明](docs/skill.md)** · [下载项目 ZIP](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip) · [查看源码](skills/safeclaude/SKILL.md)
-
-解压后在项目根目录执行 `python3 -I -B install.py`，然后在本机 Claude Code 新会话输入 `/safeclaude 检查环境`。还没法使用 Claude Code 时，直接运行下面的向导，确认前不会联网或修改配置。
+想先看看它能做什么？解压后在 Mac 打开 `Start.command`，Windows 打开 `Start.cmd`，选 **1 查看状态** 或 **2 模拟断线**。两项都不需要 Claude 账号或代理，不会启动应用。需要 Python 3.9+。也可以在项目根目录用终端打开菜单。
 
 ```sh
-python3 -I -B skills/safeclaude/scripts/safeclaude.py setup
+python3 -I -B install.py --menu
 ```
 
-需要 Python 3.9+。向导选 1、2 只做启动预检，选 3、4 增加[会话守护](docs/skill.md#会话守护)。守护每轮间隔约 30 秒，检查失败会断开经该入口的连接。它只管经过该入口的 TCP 隧道，不能保证系统全局断网或账号状态。
+| 想做什么 | 菜单选项 |
+| --- | --- |
+| 看缺少什么、守护是否运行 | **1** 查看 Claude Code 和独立网页的状态与下一步 |
+| 不影响现有配置，先试一次断线 | **2** 只用本机模拟连接和恢复 |
+| 为终端或网页设置独立入口 | **3** 选择应用和保护模式，核对代理端口并确认 |
+| 打开已配置的应用 | **4** 启动 Code，**5** 启动独立网页 |
+| 停用入口或恢复上一版 | **6** 先保存工作，再确认撤回 |
+| 让本机 AI 使用 SafeClaude | **7** 安装或升级 Claude Code 技能，**8** 安装或升级 Codex 技能 |
+| 复核 Mac 上已有的网络配置 | **9** 只读查看本机连接与配置线索，仅 macOS 显示 |
 
-**想先看故障时会怎样？** 运行下面的命令即可在本机模拟拒绝、断开和恢复。不需要代理、账号或安装，不会启动应用。
+配置和真实使用需要已安装的应用、已授权的本机 HTTP 代理和使用资格。菜单不会替你开通账号或提供网络。Code 用户建议在工作项目目录启动专用入口。新增的会话状态仅适用于本版守护启动器。
 
-```sh
-python3 -I -B skills/safeclaude/scripts/safeclaude.py guard-test
-```
+[会话守护](docs/skill.md#会话守护)每轮间隔约 30 秒，故障时关闭经过该入口的 TCP 隧道。有检测延迟，不覆盖 Desktop 或其他独立网络路径。已有正常配置时先做只读检查，无需重复部署。
 
 ## 切换 Clash 节点后，Claude 还走原来的出口吗？
 

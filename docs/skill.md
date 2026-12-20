@@ -1,4 +1,4 @@
-# SafeClaude Skill 0.2.0 · 试用版
+# SafeClaude Skill 0.3.0 · 试用版
 
 [回到首页](../README.md) · [查看 Skill](../skills/safeclaude/SKILL.md) · [查看本机脚本](../skills/safeclaude/scripts/safeclaude.py) · [下载源码](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip)
 
@@ -26,6 +26,20 @@ python3 -I -B skills/safeclaude/scripts/audit_mac.py
 - 用[六项复核方法](../skills/safeclaude/references/existing.md)区分上游约束、备用路径、设置来源、启动检查、运行中复核及更新恢复。
 - 遇到已有守护、端口或配置差异，先保留原环境。静态脚本线索不代表守护正在运行。启动器预检不能证明运行中阻断。工具不提取服务器参数，不验证账号状态。
 
+## 菜单与离线状态
+
+解压并查看源码后，macOS 可打开 `Start.command`，Windows 可打开 `Start.cmd`。Linux、macOS 也可以在项目目录执行 `python3 -I -B install.py --menu`，Windows 终端可用 `py -3 -I -B install.py --menu`。需要 Python 3.9+。请保留系统安全设置。打开菜单本身不会安装、发出外部请求或启动应用。
+
+第一次建议选 1 看状态，再选 2 做本机演练。选 3 可配置独立入口，选 4 或 5 确认后启动 Code 或网页，选 6 可撤回。选 7 或 8 是安装或升级 AI 技能，分别对应 Claude Code 和 Codex。Mac 还可选 9 复核现有配置，无需重装。只想运行向导时无须先安装技能。回车退出菜单。
+
+在已有部署上单独查看状态时，无需重新输入端口或访问 Claude。
+
+```sh
+python3 -I -B skills/safeclaude/scripts/safeclaude.py status
+```
+
+最后加 `code` 或 `web` 可只查一个入口。已配置表示启动文件存在。守护运行中表示本版会话持有锁且最近状态有效。已阻断时先保存工作，退出该会话，核对原代理后重新启动。普通模式、旧版启动器和未从此工具启动的应用不会被算作活跃守护。详见[状态说明](../skills/safeclaude/references/checks.md#识别当前状态)。
+
 ## 第一次使用
 
 在目标电脑[下载项目](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip)，解压，在包含 `install.py` 的目录打开终端。先看[安装器](../install.py)和[脚本](../skills/safeclaude/scripts/safeclaude.py)。以下命令适用于 macOS 和 Linux，Windows 可将 `python3` 换成 `py -3`。不用管理员权限。
@@ -46,7 +60,7 @@ python3 -I -B install.py
 
 使用本机 Codex 时改用 `python3 -I -B install.py --target codex`，然后输入 `$safeclaude 检查本机 Claude 网络配置`。两种安装互相独立。云端工作区的检查结果只能说明云端环境。
 
-安装器会把七个文件复制到个人目录 `~/.claude/skills/safeclaude` 或 `~/.agents/skills/safeclaude`。重复安装相同版本没有副作用。从未经修改的 0.1.0 升级时用 `python3 -I -B install.py --upgrade`，旧文件会归档。手工改动的目录会保留。升级不触碰任何已部署入口。加上 `--check` 只检查文件，加上 `--disable` 将相同版本移入个人归档，已部署的应用入口单独撤回。
+安装器会把七个文件复制到个人目录 `~/.claude/skills/safeclaude` 或 `~/.agents/skills/safeclaude`。重复安装相同版本没有副作用。从未经修改的 0.1.0 或 0.2.0 升级时用 `python3 -I -B install.py --upgrade`，旧文件会归档。手工改动的目录会保留。升级不触碰任何已部署入口。要让旧启动器也显示会话状态，先保存并退出对应应用，再选 3 按原有端口和保护模式更新启动入口，核对预览后确认。仅为查看状态无需覆盖旧入口。加上 `--check` 只检查文件，加上 `--disable` 将相同版本移入个人归档，已部署的应用入口单独撤回。
 
 ### 方式二 · 还没法使用 Claude Code
 
@@ -57,7 +71,7 @@ python3 -I -B skills/safeclaude/scripts/safeclaude.py setup
 ```
 
 1. 仅做启动预检选 1（终端）或 2（独立网页）。加会话守护选 3（终端）或 4（独立网页）。要配置两种应用时，分两次操作。
-2. 只输入已知用途的本机 HTTP 代理端口号。别输入节点地址、订阅、密码或 API 密钥。仅有普通日常端口时先停下，核实其用途。
+2. 只输入已知用途的本机 HTTP 代理端口号。若提示有唯一候选，且你明确知道当前环境指定的就是那个入口，也可输入 `env`。别输入节点地址、订阅、密码或 API 密钥。仅有普通日常端口时先停下，核实其用途。
 3. 阅读预览。输入 `yes` 才会做网络检查，并在通过后写入。直接回车取消。向导不会自动启动应用。
 4. 在独立终端或文件管理器中打开下表的入口。先关闭该专用浏览器的旧窗口。直接点原应用图标依然使用原设置。
 
@@ -110,7 +124,7 @@ python3 -I -B skills/safeclaude/scripts/safeclaude.py rollback code --confirm
 
 ## 验证范围
 
-在 Linux 临时用户目录，用合成的 Mac 设置、连接快照、本地模拟代理、一次性证书和替身应用验证。测试覆盖安装和停用、授权取消、端口拒绝、证书不可信、两入口隔离、配置冲突、异常回滚和报告脱敏。另有一次约 30 秒的演练，检查定时复核失败时旧连接关闭、新连接受阻、另一入口仍可用和重建恢复。JavaScript 测试检查生成的规则和冲突拒绝。守护功能未在真实 Mac、Windows、Claude 会话或 Mihomo 引擎上验收。没有发出真实 Claude 请求。
+在 Linux 临时用户目录，用合成的 Mac 设置、连接快照、本地模拟代理、一次性证书和替身应用验证。测试覆盖安装和停用、授权取消、端口拒绝、证书不可信、两入口隔离、配置冲突、异常回滚和报告脱敏。另有一次约 30 秒的演练，检查定时复核失败时旧连接关闭、新连接受阻、另一入口仍可用和重建恢复。JavaScript 测试检查生成的规则和冲突拒绝。菜单、升级、会话状态与守护在 Linux 隔离环境测试。尚未在真实 Mac、Windows、Claude 会话或 Mihomo 引擎上验收新版启动和守护。没有发出真实 Claude 请求。
 
 开发者可在 Linux 上用 Python 3.9+、OpenSSL 3 和 Node.js 18+ 运行。
 

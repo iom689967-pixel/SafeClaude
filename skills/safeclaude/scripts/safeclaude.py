@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ import tempfile
 import time
 import uuid
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HOME = Path.home()
 ROOT = HOME / ".safeclaude"
 WIN = os.name == "nt"
@@ -195,6 +196,7 @@ GUARD_DOMAINS = ("claude.ai", "anthropic.com", "claude.com", "claudeusercontent.
 GUARD_INTERVAL = 30
 GUARD_LIMIT = 64
 LEGACY_HASH = "2aefa80f3a20361432da8c8769b7d30725347b9003fd51742d94a8694b57558c"
+V2_HASH = "240bdf205bee7dba77b13586d7a36cd14500297bccd602b98a319d690bce4077"
 
 
 def approved_connect(header):
@@ -352,18 +354,114 @@ def preflight(kind, port, guard):
         probe(kind, port)
 
 
-async def supervise(kind, gate, child, interval=GUARD_INTERVAL):
+def try_lock(fd, writer):
+    """The supervisor holds the first byte for the entire session, including after a fault."""
+    try:
+        if WIN:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK if writer else msvcrt.LK_NBRLCK, 1)
+        else:
+            import fcntl
+            mode = fcntl.LOCK_EX if writer else fcntl.LOCK_SH
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        return True
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False
+        raise
+
+
+@contextlib.contextmanager
+def live_session(kind):
+    """Per-session private lease. No PID, port, app path, traffic or credentials."""
+    folder = ROOT / "sessions"
+    private_dir(folder, create=True)
+    fd, name = tempfile.mkstemp(prefix=kind+"-", suffix=".live", dir=folder)
+    identity = None
+    try:
+        identity = os.fstat(fd)
+        os.write(fd, b" S")
+        need(try_lock(fd, True), "无法建立本次守护状态，请重试。")
+
+        def mark(state):
+            # Status is advisory. Do not end a healthy session on a later disk error.
+            try:
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, state)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.ftruncate(fd, 1)
+        yield mark
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            if identity and os.path.samestat(identity, os.lstat(name)):
+                os.unlink(name)
+
+
+def session_flag(path):
+    """An unlocked file is a leftover, even if its timestamp is recent."""
+    try:
+        stat1 = path.lstat()
+        if (not stat.S_ISREG(stat1.st_mode) or stat1.st_nlink != 1
+                or getattr(stat1, "st_file_attributes", 0) & 1024
+                or (not WIN and (stat1.st_uid != os.geteuid() or stat1.st_mode & 0o077))):
+            return "unknown"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb", buffering=0) as fh:
+            now = os.fstat(fh.fileno())
+            if not os.path.samestat(stat1, now) or now.st_size != 2:
+                return "unknown"
+            if try_lock(fh.fileno(), False):
+                return None
+            fh.seek(1)
+            state = fh.read(1)
+            if state == b"B":
+                return "blocked"
+            if not -2 <= time.time() - now.st_mtime <= GUARD_INTERVAL + 15:
+                return "unknown"
+            return {b"A": "active", b"S": "starting"}.get(state, "unknown")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def live_summary(kind):
+    folder = ROOT / "sessions"
+    try:
+        if not present(ROOT):
+            return "未发现本版守护会话"
+        private_dir(ROOT)
+        if not present(folder):
+            return "未发现本版守护会话"
+        private_dir(folder)
+        states = [session_flag(p) for p in folder.glob(kind+"-*.live")]
+    except (Stop, OSError):
+        return "会话状态无法读取"
+    names = (("active", "守护运行中"), ("blocked", "已阻断"), ("starting", "启动中"),
+             ("unknown", "状态未确认"))
+    return "、".join(f"{label} {states.count(key)}" for key, label in names if key in states) or \
+        "未发现本版守护会话"
+
+
+async def supervise(kind, gate, child, interval=GUARD_INTERVAL, mark=None):
     """Leave the application alive so the user can save work. Never kill other processes."""
     deadline = time.monotonic() + interval
     notified = False
     while child.poll() is None:
         if gate.blocked.is_set():
             if not notified:
+                if mark:
+                    mark(b"B")
                 print("守护已阻断本入口的新旧连接。请保存工作并退出，修复后从专用入口重新启动。", flush=True)
                 notified = True
         elif time.monotonic() >= deadline:
             try:
                 await gate.check(kind)
+                if mark:
+                    mark(b"A")
             except Stop:
                 gate.trip()
             deadline = time.monotonic() + interval
@@ -378,13 +476,15 @@ async def guarded_start(kind, cfg):
         unchanged(kind, cfg)
         args, env = application(kind, cfg, gate.port)
         print("守护入口已通过 CONNECT 和 TLS，运行中每 30 秒复查。请保留此终端。", flush=True)
-        child = subprocess.Popen(args, env=env)
-        # Ctrl+C belongs to the foreground application, not to the gate.
-        original = signal.signal(signal.SIGINT, lambda *_: None)
-        try:
-            return await supervise(kind, gate, child)
-        finally:
-            signal.signal(signal.SIGINT, original)
+        with live_session(kind) as mark:
+            child = subprocess.Popen(args, env=env)
+            mark(b"A")
+            # Ctrl+C belongs to the foreground application, not to the gate.
+            original = signal.signal(signal.SIGINT, lambda *_: None)
+            try:
+                return await supervise(kind, gate, child, mark=mark)
+            finally:
+                signal.signal(signal.SIGINT, original)
 
 
 async def guard_test():
@@ -618,8 +718,9 @@ def unchanged(kind, config):
 
 
 def compatible(config):
-    return config["runner"] == digest(Path(__file__).read_bytes()) or (
-        config["runner"] == LEGACY_HASH and config.get("version") == "0.1.0" and "guard" not in config)
+    return (config["runner"] == digest(Path(__file__).read_bytes()) or
+            (config["runner"] == LEGACY_HASH and config.get("version") == "0.1.0" and "guard" not in config) or
+            (config["runner"] == V2_HASH and config.get("version") == "0.2.0" and "guard" in config))
 
 
 def verify(kind, launching=False):
@@ -669,19 +770,67 @@ def inspect(kind):
     try:
         cfg = active(kind)
         if not cfg:
-            return "未配置"
+            return "未发现 SafeClaude 专用入口"
         if not compatible(cfg):
             return "入口版本与当前脚本不同"
-        return "已配置（运行中守护，当前运行状态未测）" if cfg.get("guard") else "已配置（仅启动预检）"
+        legacy = "，旧启动器" if cfg["runner"] in (LEGACY_HASH, V2_HASH) else ""
+        mode = "运行中守护" if cfg.get("guard") else "仅启动预检"
+        return f"已配置（{mode}{legacy}）"
     except (Stop, ValueError, OSError, TypeError):
         return "配置待检查"
+
+
+def entry_path(kind):
+    return ("%USERPROFILE%\\.safeclaude\\" + kind + "\\" + START if WIN
+            else f"~/.safeclaude/{kind}/{START}")
+
+
+def readiness(kind, cfg=None):
+    binary = cfg["bin"] if cfg else program(kind)
+    if not binary:
+        return ("请先安装官方 Claude Code，或先选择网页版。" if kind == "code"
+                else "请先安装 Chrome、Chromium 或 Edge，或选择已安装的 Claude Code。")
+    try:
+        check_app(kind, binary)
+        if cfg:
+            need(compatible(cfg), "请用对应版本检查启动入口，勿覆盖现有文件。")
+            need(Path(cfg["python"]).is_file() and os.access(cfg["python"], os.X_OK)
+                 and os.access(ROOT / kind / START, os.X_OK), "请检查启动文件或 Python 的执行权限。")
+    except Stop as exc:
+        return str(exc)
+    return ""
+
+
+def status(kind=None):
+    print(f"SafeClaude {VERSION} · 本机状态 · 离线")
+    for key in ((kind,) if kind else HOST):
+        label = "Claude Code" if key == "code" else "独立网页"
+        print(f"\n{label} · {inspect(key)}")
+        live = live_summary(key)
+        print("  会话", live)
+        if "已阻断" in live:
+            print("  保存工作并退出受影响的会话，核实原代理恢复后再打开专用入口。")
+        try:
+            cfg = active(key)
+            issue = readiness(key, cfg)
+            if cfg and cfg["runner"] in (LEGACY_HASH, V2_HASH):
+                print("  旧启动器不报告实时状态。可保留使用，或用新版向导按原设置更新。")
+            if issue:
+                print("  下一步", issue)
+            elif cfg:
+                print("  启动入口", entry_path(key))
+            else:
+                print("  已有其他启动方式可继续保留。需要新入口时再运行 setup。")
+        except (Stop, OSError, ValueError, TypeError, RuntimeError):
+            print("  配置待检查，请保留原文件，暂不重新部署。")
+    print("\n仅显示本版守护会话。普通模式、旧版和直接打开的应用不在统计内。未测试公网出口或账号。")
 
 
 def doctor():
     print(f"SafeClaude {VERSION} · {platform.system()} · 仅本执行环境 · 离线")
     for kind in HOST:
         app = "找到应用" if program(kind) else "未找到支持的应用"
-        print(f"{kind}  {app} · {inspect(kind)}")
+        print(f"{kind}  {app} · {inspect(kind)} · {live_summary(kind)}")
     print("本机 HTTP 端口候选", "有，需核实用途" if local_env_port() else "未得出唯一候选")
     print("Code 配置检查", "需复核网关或配置" if has_override() else "常用位置未见明显冲突")
     print("已设置的变量名", ", ".join(sorted(k for k in os.environ if k.lower() in VARS)) or "无")
@@ -713,6 +862,7 @@ def plan(kind, port, guard=False):
 def report(kind):
     print(f"# SafeClaude · {kind} · {platform.system()}\n")
     print(f"本机入口{inspect(kind)}。未读取历史会话或进行联网测试。\n")
+    print(f"本版守护会话 · {live_summary(kind)}。此项不代表真实流量验收结果。\n")
     print("| 观察项 | 结果 | 脱敏证据 |\n| --- | --- | --- |")
     for i, label in enumerate(CHECKS, 1):
         print(f"| {i:02} {label} | 未测 | |")
@@ -735,11 +885,20 @@ def setup():
         kind = {"1": "code", "2": "web", "3": "code", "4": "web"}.get(choice)
         guard = choice in ("3","4")
         need(kind, "请选择 1、2、3 或 4。")
+        old = active(kind)
+        require_mode(old, guard)
+        issue = readiness(kind)
+        need(not issue, issue)
+        candidate = local_env_port()
+        if candidate:
+            print("检测到唯一的回环 HTTP 端口候选。只有已核实它的用途时才输入 env 选用。")
+        if old:
+            print("已有配置。更新会保留上版，当前会话请先保存并退出。")
         raw = input("已确认归属的本机 HTTP 端口号（不填密码或 URL）  ").strip()
         if not raw:
             return
-        need(re.fullmatch("[0-9]{4,5}", raw) and port_ok(int(raw)), "请输入有效的本机端口号。")
-        port = int(raw)
+        port = candidate if raw == "env" else (int(raw) if re.fullmatch("[0-9]{4,5}", raw) else None)
+        need(port_ok(port), "请提供已确认的本机 HTTP 端口号，范围 1024–65535。")
         plan(kind, port, guard)
         print("只继续处理本次选择。代理可看到目标域名。已有入口会备份，应用不会自动启动。")
         if input("确认使用该授权端口验证 TLS 并部署？输入 yes 继续  ").strip() != "yes":
@@ -749,19 +908,85 @@ def setup():
         print("已取消，未写入、未联网。")
         return
     print(apply(kind, port, guard))
-    print(f"在独立终端打开 ~/.safeclaude/{kind}/{START}。关闭应用后可用 rollback 撤回入口。")
+    print("在独立终端打开", entry_path(kind), "。关闭应用后可用 rollback 撤回入口。")
+
+
+def menu(install=None):
+    print(f"SafeClaude {VERSION}  |  本机向导")
+    print("可先查看状态或模拟断线，无需账号和代理。配置入口需已授权的本机 HTTP 代理。")
+    audit = Path(__file__).with_name("audit_mac.py")
+    offer_audit = sys.platform == "darwin" and audit.is_file() and not audit.is_symlink()
+    while True:
+        print("\n[1] 查看状态    [2] 模拟断线    [3] 配置入口")
+        print("[4] 启动 Code   [5] 启动网页    [6] 撤回入口")
+        if install:
+            print("[7] 安装或升级 Claude Code 技能    [8] 安装或升级 Codex 技能")
+        if offer_audit:
+            print("[9] 只读检查 Mac 现有配置与本机连接（脱敏）")
+        try:
+            choice = input("选择编号，回车退出  ").strip()
+            if choice in ("", "0"):
+                return
+            if choice == "1":
+                status()
+            elif choice == "2":
+                asyncio.run(asyncio.wait_for(guard_test(), 10))
+            elif choice == "3":
+                setup()
+            elif choice in ("4", "5"):
+                kind = "code" if choice == "4" else "web"
+                cfg = active(kind)
+                need(cfg, "尚无此入口，先选 3 完成配置。")
+                issue = readiness(kind, cfg)
+                need(not issue, issue)
+                print(inspect(kind), "启动前经指定代理验证 CONNECT 和 TLS，应用随后会联网。")
+                if cfg.get("guard"):
+                    print("守护中每轮间隔约 30 秒，故障会断开本入口连接，请保留此终端。")
+                if input("输入 yes 启动  ").strip() == "yes":
+                    start(kind)
+            elif choice == "6":
+                kind = {"1": "code", "2": "web"}.get(input("撤回哪个入口？[1] Code [2] 网页，回车取消  ").strip())
+                if not kind:
+                    continue
+                cfg = active(kind)
+                need(cfg, "尚无此入口，无需撤回。")
+                print("将恢复上版入口，保护模式可能改变。" if cfg["prev"] else "将停用首次部署的入口。")
+                if input("保存工作并退出该会话后，输入 yes 撤回  ").strip() == "yes":
+                    print(rollback(kind))
+            elif install and choice in ("7","8"):
+                target = "claude" if choice == "7" else "codex"
+                print("仅在个人目录安装或升级", target, "技能。原版会归档，保留已部署的启动入口。")
+                if input("输入 yes 确认  ").strip() == "yes":
+                    install(target)
+            elif offer_audit and choice == "9":
+                read_reg(audit, 250000)
+                result = subprocess.run([sys.executable, "-I", "-B", str(audit)], stdin=subprocess.DEVNULL,
+                                        check=False, timeout=30)
+                need(result.returncode == 0, "未完成 Mac 复核，未改动配置。")
+            else:
+                print("请选择列表中的编号。")
+        except (KeyboardInterrupt, EOFError):
+            return
+        except Stop as exc:
+            print("已停止 ·", exc)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, asyncio.TimeoutError,
+                subprocess.TimeoutExpired):
+            print("操作未完成。请核实应用、文件权限或配置，保留现有文件。")
 
 
 def main():
     parser = Parser(description="SafeClaude · 默认仅在本机只读检查", allow_abbrev=False)
     commands = parser.add_subparsers(dest="op")
     for name, help_text in [("doctor", "只读检查"), ("setup", "本机交互向导"), ("plan", "离线预览"),
+                            ("menu", "交互菜单"), ("status", "离线查看部署与当前守护会话"),
                             ("guard-test", "回环模拟守护故障与恢复，不联网或启动应用"),
                             ("apply", "验证并部署"), ("verify", "验证已部署的入口"),
                             ("start", "复核后启动"), ("report", "生成九项报告底稿"),
                             ("rollback", "撤回上次部署")]:
         sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
-        if name not in ("doctor", "setup", "guard-test"):
+        if name == "status":
+            sub.add_argument("kind", choices=HOST, nargs="?")
+        elif name not in ("doctor", "setup", "guard-test", "menu"):
             sub.add_argument("kind", choices=HOST)
         if name in ("plan", "apply"):
             sub.add_argument("--guard", action="store_true", help="开启会话守护，复查失败时阻断该入口")
@@ -771,6 +996,10 @@ def main():
     opt = parser.parse_args()
     if not opt.op or opt.op == "doctor":
         doctor()
+    elif opt.op == "menu":
+        menu()
+    elif opt.op == "status":
+        status(opt.kind)
     elif opt.op == "setup":
         setup()
     elif opt.op == "guard-test":

@@ -288,6 +288,108 @@ printf '%s\\n' "$https_proxy" "$HTTP_PROXY" "$no_proxy" "$ALL_PROXY" "$@" > "$HO
         self.assertFalse(self.root.exists())
         self.assertFalse(self.mark.exists())
 
+    def test_status_no_network_or_write(self):
+        n=[len(s.events) for s in self.servers]
+        status=self.run_sc("status")
+        self.assertIn("Claude Code",status)
+        self.assertIn("未发现 SafeClaude 专用入口",status)
+        self.assertIn("独立网页",status)
+        self.assertNotIn("独立网页",self.run_sc("status","code"))
+        self.assertIn("未发现本版守护会话",status)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.mark.exists())
+        self.assertEqual(n,[len(s.events) for s in self.servers])
+
+    def test_mac_menu_only_on_request(self):
+        with mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch("builtins.input", side_effect=["9",""]), \
+             mock.patch.object(sc.subprocess,"run",return_value=subprocess.CompletedProcess([],0)) as invoked, \
+             mock.patch.object(sc,"setup",side_effect=AssertionError("setup")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            sc.menu()
+        self.assertIn("只读检查 Mac",out.getvalue())
+        self.assertEqual(invoked.call_count,1)
+        self.assertEqual(invoked.call_args.args[0],
+                         [sys.executable,"-I","-B",str(SCRIPT.with_name("audit_mac.py"))])
+        self.assertFalse(self.root.exists())
+
+    def test_prerequisites_before_port(self):
+        (self.home/".local/bin/claude").unlink()
+        out=self.run_sc("setup",stdin="3\n",code=1)
+        self.assertIn("请先安装官方",out)
+        self.assertNotIn("已确认归属的本机",out)
+        self.assertFalse(self.root.exists())
+
+    def test_menu_approvals_and_rollback(self):
+        before=len(self.servers[0].events)
+        self.run_sc("menu",stdin="3\n3\n"+self.a+"\nno\n\n")
+        self.assertFalse(self.root.exists())
+        self.assertEqual(before,len(self.servers[0].events))
+        self.run_sc("menu",stdin="3\n3\n"+self.a+"\nyes\n4\nno\n6\n1\nno\n\n")
+        self.assertFalse(self.mark.exists())
+        self.assertTrue((self.root/"code/profile.json").is_file())
+        self.run_sc("menu",stdin="4\nyes\n")
+        self.assertTrue(self.mark.is_file())
+        self.run_sc("menu",stdin="6\n1\nyes\n\n")
+        self.assertFalse((self.root/"code").exists())
+
+    def test_explicit_env_only(self):
+        self.env["HTTPS_PROXY"]="http://localhost:"+self.a
+        self.run_sc("setup",stdin="1\n\n")
+        self.assertFalse(self.root.exists())
+        self.run_sc("setup",stdin="1\nenv\nyes\n")
+        self.assertEqual(json.loads((self.root/"code/profile.json").read_text())["port"],int(self.a))
+
+    def test_status_counts_sessions_and_modes(self):
+        self.guarded()
+        with mock.patch.object(sc,"ROOT",self.root), sc.live_session("code") as first, sc.live_session("code") as second:
+            first(b"A")
+            second(b"A")
+            out=self.run_sc("status","code")
+            self.assertIn("守护运行中 2",out)
+            self.assertNotIn(self.a,out)
+            second(b"B")
+            out=self.run_sc("status","code")
+            self.assertIn("守护运行中 1",out)
+            self.assertIn("已阻断 1",out)
+            self.assertNotIn("已阻断",self.run_sc("status","web"))
+            self.assertIn("已阻断 1",self.run_sc("report","code"))
+            for item in (self.root/"sessions").iterdir():
+                self.assertIn(item.read_bytes(),[b" A",b" B"])
+        self.assertFalse(list((self.root/"sessions").iterdir()))
+        self.assertIn("未发现本版守护会话",self.run_sc("status"))
+
+    def test_stale_and_stopped_session_not_reported_active(self):
+        self.guarded()
+        with mock.patch.object(sc,"ROOT",self.root), sc.live_session("code") as mark:
+            mark(b"A")
+            lease=next((self.root/"sessions").iterdir())
+            os.utime(lease,(1,1))
+            self.assertIn("状态未确认",self.run_sc("status","code"))
+        lease.write_bytes(b" A")
+        lease.chmod(0o600)
+        self.assertIn("未发现本版守护会话",self.run_sc("status","code"))
+        self.assertTrue(lease.exists())
+
+    def test_session_link_not_followed(self):
+        self.guarded()
+        folder=self.root/"sessions"
+        folder.mkdir(mode=0o700)
+        sample=self.home/"private-hint"
+        sample.write_text("private-hint")
+        (folder/"code-sample.live").symlink_to(sample)
+        self.assertIn("状态未确认",self.run_sc("status","code"))
+        self.assertEqual(sample.read_text(),"private-hint")
+
+    def test_status_corrupt_config(self):
+        self.guarded()
+        profile=self.root/"code/profile.json"
+        profile.write_text("private-hint")
+        out=self.run_sc("status","code")
+        self.assertIn("配置待检查",out)
+        self.assertNotIn("启动入口",out)
+        self.assertEqual(profile.read_text(),"private-hint")
+
     def test_guard_downgrade_and_rollback(self):
         self.deploy(self.a)
         profile=self.root/"code/profile.json"

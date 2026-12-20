@@ -67,12 +67,21 @@ with connect() as conn:
                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as proc:
             try:
                 await_signal("ready",8)
+                active = self.run_sc("status","code")
+                self.assertIn("守护运行中 1", active)
+                self.assertNotIn("守护运行中 1", self.run_sc("status","web"))
                 begin=time.monotonic()
                 self.servers[0].reject=True
                 await_signal("closed",43)
                 seconds=time.monotonic()-begin
                 self.assertGreater(seconds,24)
                 self.assertIsNone(proc.poll())
+                for _ in range(5):
+                    if "已阻断 1" in self.run_sc("status","code"):
+                        break
+                    time.sleep(.1)
+                else:
+                    self.fail("Blocked session did not appear in the status query")
                 self.run_sc("verify","web")
                 self.servers[0].reject=False
                 count=len(self.servers[0].events)
@@ -83,6 +92,7 @@ with connect() as conn:
                 self.assertEqual(out.count("已阻断"),1)
                 self.assertNotIn("private-hint",out+err)
                 self.assertEqual(count,len(self.servers[0].events))
+                self.assertIn("未发现本版守护会话",self.run_sc("status","code"))
                 self.run_sc("verify","code")
                 print("PASS: established TLS closed in %.1fs, test app stayed alive, separate web probe succeeded, new connection blocked after recovery, fresh preflight passed." % seconds)
             finally:

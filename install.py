@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import sys
@@ -16,13 +17,22 @@ FIRST = ("SKILL.md", "agents/openai.yaml", "references/checks.md",
 
 
 FILES = FIRST + ("scripts/audit_mac.py", "references/existing.md")
-# Upgrade only the exact unedited first public package. Never replace user additions.
+# Upgrade exact public packages only. Never replace user additions.
 FIRST_DIGESTS = (
     "095d2d91f8e1fc0c48aaeebf0c48ab5b016d2915b4b8665baf94738dcc9d6004",
     "260d1325f2d1e026af7aff166a51fa3b8320949434483638645c349ad8be7ee6",
     "b12dc29149924fa9d1d4706592bed32edcf6c54a545c159fa0b8293c2cdeb5e4",
     "2aefa80f3a20361432da8c8769b7d30725347b9003fd51742d94a8694b57558c",
     "104c3b22f43faa653b317a8b3caa6a932bfaa5532b37ae1194973d61ada5dbb9",
+)
+V2_DIGESTS = (
+    "a494a01c2e08e7fb6f6d7757ad6add8f1e21ca214b8be0c228213dc60aaf20de",
+    "a257d49509ac2c19cdcdf131d353bad280c8e0534b6234ab0e47dc1c4d1d6e74",
+    "37741e85c621a11b24b85c9b6208cd920e2fd3fa400ceb9ff524f592f85f3042",
+    "240bdf205bee7dba77b13586d7a36cd14500297bccd602b98a319d690bce4077",
+    "104c3b22f43faa653b317a8b3caa6a932bfaa5532b37ae1194973d61ada5dbb9",
+    "1b2fe03b506604678d808ff887e9c0d4d9bdd3c78be08440beaded75e380f275",
+    "1f491d5617390c7a8fa673e1011a2dc62bd9ebdf4b000400b19d044702ee56e2",
 )
 
 
@@ -64,13 +74,29 @@ def collect(folder, installed=False):
 
 
 def main():
-    cli = argparse.ArgumentParser(description="安装、检查或停用 SafeClaude，不联网，不改代理。")
+    cli = argparse.ArgumentParser(description="安装、检查或停用 SafeClaude。安装本身不联网。", allow_abbrev=False)
     cli.add_argument("--target", choices=("claude", "codex"), default="claude")
     opt = cli.add_mutually_exclusive_group()
-    opt.add_argument("--upgrade", action="store_true", help="仅从未改动的 0.1.0 升级，保留旧版")
+    opt.add_argument("--upgrade", action="store_true", help="仅从未改动的 0.1.0 或 0.2.0 升级，保留旧版")
+    opt.add_argument("--menu", action="store_true", help="打开本机交互菜单，等待选择")
     opt.add_argument("--check", action="store_true", help="只对比已安装文件")
     opt.add_argument("--disable", action="store_true", help="将现有安装移入个人归档")
     args = cli.parse_args()
+    if args.menu:
+        collect(SOURCE)
+        def install(target):
+            root = Path.home() / (".claude" if target == "claude" else ".agents")
+            upgrading = exists(root / "skills/safeclaude")
+            try:
+                manage(argparse.Namespace(target=target, check=False, disable=False, upgrade=upgrading))
+            except SystemExit as exc:
+                print(exc)
+        runpy.run_path(str(SOURCE/"scripts/safeclaude.py"))["menu"](install)
+        return
+    manage(args)
+
+
+def manage(args):
     need_dir = ".claude" if args.target == "claude" else ".agents"
     base = Path.home() / need_dir
     skills = base / "skills"
@@ -88,8 +114,10 @@ def main():
         saved = collect(dest, True)
         is_first = set(saved) == set(FIRST) and tuple(
             hashlib.sha256(saved[name]).hexdigest() for name in FIRST) == FIRST_DIGESTS
-        if saved != data and not (args.upgrade and is_first):
-            sys.exit("已有同名目录且文件不同。原版 0.1.0 可加 --upgrade。手工修改须先保留，未覆盖。")
+        is_second = set(saved) == set(FILES) and tuple(
+            hashlib.sha256(saved[name]).hexdigest() for name in FILES) == V2_DIGESTS
+        if saved != data and not (args.upgrade and (is_first or is_second)):
+            sys.exit("已有同名目录且文件不同。原版 0.1.0、0.2.0 可加 --upgrade。手工修改须先保留，未覆盖。")
         if saved == data and not args.disable:
             print("本版已安装，文件一致。")
             return
