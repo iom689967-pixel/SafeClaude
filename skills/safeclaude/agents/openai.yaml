@@ -1,4 +1,4 @@
 interface:
   display_name: "SafeClaude"
-  short_description: "检查 Claude 网络和守护状态，模拟断线，配置独立启动并支持回滚"
+  short_description: "检查 Claude 网络，配置会话守护、后台网页和 Mac 桌面试验入口"
   default_prompt: "用 $safeclaude 在目标电脑检查 Claude 环境，给出可回滚的配置方案，先不要修改。"

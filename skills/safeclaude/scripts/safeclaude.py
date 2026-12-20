@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -22,12 +23,16 @@ import tempfile
 import time
 import uuid
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HOME = Path.home()
 ROOT = HOME / ".safeclaude"
 WIN = os.name == "nt"
 START = "start.cmd" if WIN else "start.command"
-HOST = {"code": "api.anthropic.com", "web": "claude.ai"}
+HOST = {"code": "api.anthropic.com", "web": "claude.ai", "desktop": "claude.ai"}
+LABEL = {"code": "Claude Code", "web": "独立网页", "desktop": "Claude Desktop（macOS 试验）"}
+MAC_DESKTOP_ID = "com.anthropic.claudefordesktop"
+MAC_TEAM = "Q6L2SF6YDW"
+OS_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 BYPASS = "localhost,127.0.0.1,::1,.local"
 CHECKS = ("路径基线", "日常切换", "应用复核", "启动拦截", "新连接", "存量连接",
@@ -135,7 +140,86 @@ def trusted(path):
     return True
 
 
+def desktop_binaries():
+    return tuple(d / "Claude.app/Contents/MacOS/Claude"
+                 for d in (Path("/Applications"), HOME / "Applications"))
+
+
+def desktop_location(binary):
+    need(sys.platform == "darwin", "Desktop 试验入口仅支持 macOS。")
+    need(binary and Path(binary) in desktop_binaries() and trusted(binary)
+         and Path(binary).resolve() == Path(binary),
+         "请使用标准 Applications 目录下的 Claude.app。不要替换现有启动器。")
+
+
+def desktop_signature(binary):
+    """Require a valid Apple-anchored signature with the expected app identity."""
+    desktop_location(binary)
+    rule = ('anchor apple generic and identifier "' + MAC_DESKTOP_ID +
+            '" and certificate leaf[subject.OU] = "' + MAC_TEAM + '"')
+    try:
+        result = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--all-architectures",
+                                 "-R="+rule, str(Path(binary).parents[2])],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, env=OS_ENV, timeout=18, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Stop("无法完成 Desktop 签名校验，已停止。") from None
+    need(result.returncode == 0, "Desktop 签名或发行身份不匹配，请核对官方应用。")
+
+
+def mac_query(argv):
+    """Fixed local commands only. Never include process arguments, paths or PIDs in output."""
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=OS_ENV, timeout=3, check=False)
+        if result.returncode == 0 and len(result.stdout) < 3000000:
+            return result.stdout.decode("utf-8", "replace").splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
+def desktop_idle():
+    rows = mac_query(["/bin/ps", "-axo", "comm="])
+    need(rows, "无法核实 Desktop 是否已退出，已停止。")
+    names = [row.strip().rsplit("/", 1)[-1] for row in rows]
+    need(not any(name == "Claude" or name.startswith("Claude Helper") for name in names),
+         "已发现 Desktop 或 Helper。请先保存并正常退出应用，工具不会强制关闭它。")
+
+
+def desktop_seen(pid, port):
+    """Confirm at least one client-side TCP socket belongs to the launched process tree."""
+    parents = {}
+    for line in mac_query(["/bin/ps", "-axo", "pid=,ppid="]):
+        pair = line.split()
+        if len(pair) == 2 and all(x.isdigit() for x in pair):
+            parents[pair[0]] = pair[1]
+    if str(pid) not in parents:
+        return False
+    group = {str(pid)}
+    for _ in range(6):
+        children = {p for p, parent in parents.items() if parent in group}
+        if children <= group:
+            break
+        group.update(children)
+    if len(group) > 256:
+        return False
+    rows = mac_query(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(sorted(group)),
+                      "-iTCP@127.0.0.1:"+str(port), "-sTCP:ESTABLISHED", "-Fpn"])
+    selected = False
+    for line in rows:
+        if line.startswith("p"):
+            selected = line[1:] in group
+        elif selected and re.fullmatch(r"n127\.0\.0\.1:\d+->127\.0\.0\.1:"+str(port), line):
+            return True
+    return False
+
+
 def program(kind):
+    if kind == "desktop":
+        if sys.platform != "darwin":
+            return None
+        return next((str(p) for p in desktop_binaries() if trusted(p) and p.resolve() == p), None)
     if kind == "code":
         paths = [shutil.which("claude.exe" if WIN else "claude"),
                  HOME / ".local/bin" / ("claude.exe" if WIN else "claude"),
@@ -197,6 +281,7 @@ GUARD_INTERVAL = 30
 GUARD_LIMIT = 64
 LEGACY_HASH = "2aefa80f3a20361432da8c8769b7d30725347b9003fd51742d94a8694b57558c"
 V2_HASH = "240bdf205bee7dba77b13586d7a36cd14500297bccd602b98a319d690bce4077"
+V3_HASH = "b80b00f16a9b4bd3628b6d877a1ed58c7e50bb37d39d1627143b642c9bc4dcf8"
 
 
 def approved_connect(header):
@@ -417,11 +502,12 @@ def session_flag(path):
                 return None
             fh.seek(1)
             state = fh.read(1)
-            if state == b"B":
-                return "blocked"
+            prefix = "bg-" if state.islower() else ""
+            if state.upper() == b"B":
+                return prefix + "blocked"
             if not -2 <= time.time() - now.st_mtime <= GUARD_INTERVAL + 15:
                 return "unknown"
-            return {b"A": "active", b"S": "starting"}.get(state, "unknown")
+            return prefix + {b"A": "active", b"S": "starting", b"D": "seen"}.get(state.upper(), "unknown")
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -440,9 +526,11 @@ def live_summary(kind):
         states = [session_flag(p) for p in folder.glob(kind+"-*.live")]
     except (Stop, OSError):
         return "会话状态无法读取"
-    names = (("active", "守护运行中"), ("blocked", "已阻断"), ("starting", "启动中"),
-             ("unknown", "状态未确认"))
-    return "、".join(f"{label} {states.count(key)}" for key, label in names if key in states) or \
+    running = "守护运行中（未确认 Desktop 连入）" if kind == "desktop" else "守护运行中"
+    names = (("active", running), ("seen", "守护运行中（曾观察到 Desktop 连入）"),
+             ("blocked", "已阻断"), ("starting", "启动中"), ("unknown", "状态未确认"))
+    return "、".join(f"{tag}{label} {states.count(prefix+key)}" for prefix,tag in (("", ""),("bg-", "后台"))
+                    for key, label in names if prefix+key in states) or \
         "未发现本版守护会话"
 
 
@@ -450,6 +538,8 @@ async def supervise(kind, gate, child, interval=GUARD_INTERVAL, mark=None):
     """Leave the application alive so the user can save work. Never kill other processes."""
     deadline = time.monotonic() + interval
     notified = False
+    observed = False
+    sample_at = 0.0
     while child.poll() is None:
         if gate.blocked.is_set():
             if not notified:
@@ -461,30 +551,91 @@ async def supervise(kind, gate, child, interval=GUARD_INTERVAL, mark=None):
             try:
                 await gate.check(kind)
                 if mark:
-                    mark(b"A")
+                    mark(b"D" if observed else b"A")
             except Stop:
                 gate.trip()
             deadline = time.monotonic() + interval
             continue
+        elif kind == "desktop" and not observed and gate.tasks and time.monotonic() >= sample_at:
+            sample_at = time.monotonic() + 5
+            observed = await asyncio.to_thread(desktop_seen, child.pid, gate.port)
+            if observed and mark and not gate.blocked.is_set() and child.poll() is None:
+                mark(b"D")
         await asyncio.sleep(0.2)
     return 1 if gate.blocked.is_set() else child.returncode
 
 
-async def guarded_start(kind, cfg):
+@contextlib.contextmanager
+def gui_lock(kind):
+    """Serialize launches of the same GUI profile without changing the application."""
+    if kind == "code" or WIN:
+        yield
+        return
+    with (ROOT / kind / "profile.json").open("rb") as handle:
+        need(try_lock(handle.fileno(), True), "此图形入口已有守护会话，请先正常退出。")
+        yield
+
+
+async def guarded_start(kind, cfg, worker=False):
     async with SessionGate(cfg["port"]) as gate:
         await gate.check(kind)
         unchanged(kind, cfg)
         args, env = application(kind, cfg, gate.port)
-        print("守护入口已通过 CONNECT 和 TLS，运行中每 30 秒复查。请保留此终端。", flush=True)
-        with live_session(kind) as mark:
-            child = subprocess.Popen(args, env=env)
+        if not worker:
+            print("守护入口已通过 CONNECT 和 TLS，运行中每 30 秒复查。请保留此终端。", flush=True)
+        with live_session(kind) as record:
+            def mark(value):
+                record(value.lower() if worker else value)
+            quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL) if worker else {}
+            child = subprocess.Popen(args, env=env, **quiet)
             mark(b"A")
+            if worker:
+                await asyncio.sleep(.6)
+                need(child.poll() is None, "应用启动后立即退出，未确认后台会话。")
+                if gate.blocked.is_set():
+                    mark(b"B")
+                try:
+                    print("GUARD_BLOCKED" if gate.blocked.is_set() else "GUARD_READY", flush=True)
+                except BrokenPipeError:
+                    pass
+                with open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
             # Ctrl+C belongs to the foreground application, not to the gate.
             original = signal.signal(signal.SIGINT, lambda *_: None)
             try:
                 return await supervise(kind, gate, child, mark=mark)
             finally:
                 signal.signal(signal.SIGINT, original)
+
+
+def background_start(kind):
+    """No login item or persistent daemon. The detached supervisor owns one GUI child."""
+    need(kind in ("desktop", "web") and sys.platform in ("darwin", "linux"),
+         "后台会话仅支持 macOS Desktop 和 macOS/Linux 守护网页。")
+    cfg = active(kind)
+    need(cfg and cfg.get("guard") and compatible(cfg), "请先配置兼容的守护入口。")
+    if kind == "desktop":
+        desktop_location(cfg["bin"])
+    cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "start", kind, "--session-worker"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    with proc.stdout as channel:
+        ready = select.select([channel], [], [], 50)[0]
+        need(ready, "启动结果暂未确认。请用 status 核实，不要重复启动。")
+        reply = channel.readline(512).strip()
+    if reply not in (b"GUARD_READY", b"GUARD_BLOCKED"):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1)
+        if reply.startswith(b"STOP ") and len(reply) < 490:
+            raise Stop(reply[5:].decode("utf-8", "replace"))
+        raise Stop("后台启动未确认。请检查应用、已有会话与代理后再试。")
+    if reply == b"GUARD_BLOCKED":
+        print("后台守护已阻断。请保存工作并退出应用，核实代理后重新打开。")
+    else:
+        print("后台守护已启动，可关闭菜单终端。退出应用后守护自动结束。")
+    print("重新打开菜单选 1 查看当前会话。启动不代表实际应用流量已验证。")
+    print("保存工作并完全退出应用即可结束守护。菜单 6 仅撤回配置。")
 
 
 async def guard_test():
@@ -589,6 +740,7 @@ def snapshot(path, kind):
     raw = read_reg(path / "profile.json", 16384)
     obj = json.loads(raw)
     need(isinstance(obj, dict) and obj.get("kind") == kind and obj.get("schema") == 1
+         and (kind != "desktop" or obj.get("guard") is True)
          and type(obj.get("guard", False)) is bool
          and ("guard" in obj or obj.get("runner") == LEGACY_HASH)
          and port_ok(obj.get("port")) and isinstance(obj.get("bin"), str)
@@ -656,7 +808,12 @@ def swap(kind, new, retired, expected):
         raise
 
 
-def check_app(kind, binary):
+def check_app(kind, binary, signature=True):
+    if kind == "desktop":
+        desktop_location(binary)
+        if signature:
+            desktop_signature(binary)
+        return
     need(binary and trusted(binary), "缺少受信任的本机应用，请确认官方安装位置。")
     if kind == "code":
         need(not has_override(), "发现网关、代理设置冲突或配置无法解析，请在本地复核。")
@@ -671,6 +828,7 @@ def require_mode(old, guard):
 
 
 def apply(kind, port, guard=False):
+    need(kind != "desktop" or guard, "Desktop 试验入口要求显式选择 --guard。")
     binary = program(kind)
     check_app(kind, binary)
     initial = active(kind)
@@ -718,9 +876,12 @@ def unchanged(kind, config):
 
 
 def compatible(config):
-    return (config["runner"] == digest(Path(__file__).read_bytes()) or
+    if config["runner"] == digest(Path(__file__).read_bytes()):
+        return True
+    return config["kind"] != "desktop" and (
             (config["runner"] == LEGACY_HASH and config.get("version") == "0.1.0" and "guard" not in config) or
-            (config["runner"] == V2_HASH and config.get("version") == "0.2.0" and "guard" in config))
+            (config["runner"] == V2_HASH and config.get("version") == "0.2.0" and "guard" in config) or
+            (config["runner"] == V3_HASH and config.get("version") == "0.3.0" and "guard" in config))
 
 
 def verify(kind, launching=False):
@@ -744,6 +905,14 @@ def application(kind, cfg, port):
     if kind == "code":
         need(not os.getenv("CLAUDECODE"), "请从独立终端启动，避免嵌套 Claude Code 会话。")
         env = env_for(port)
+    elif kind == "desktop":
+        need(cfg.get("guard") and port_ok(port), "Desktop 仅支持守护模式。")
+        desktop_location(binary)
+        desktop_idle()
+        allowed = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "__CF_USER_TEXT_ENCODING")
+        env = {k: v for k,v in env_for(port).items() if k in allowed or k.lower() in VARS}
+        env["PATH"] = OS_ENV["PATH"]
+        args.append(f"--proxy-server=http://127.0.0.1:{port}")
     else:
         prefix = "web-guard-data-" if cfg.get("guard") else "web-data-"
         profile = ROOT / (prefix + str(cfg["port"]))
@@ -755,12 +924,21 @@ def application(kind, cfg, port):
     return args, env
 
 
-def start(kind):
+def start(kind, worker=False):
+    if worker:
+        need(kind in ("desktop", "web") and sys.platform in ("darwin", "linux") and
+             (active(kind) or {}).get("guard"), "后台需要受支持的图形守护入口。")
     if kind == "code":
         need(not os.getenv("CLAUDECODE"), "请从独立终端启动，避免嵌套 Claude Code 会话。")
+    if kind == "desktop":
+        need(sys.platform == "darwin", "Desktop 试验入口仅支持 macOS。")
+        desktop_idle()
     cfg = verify(kind, launching=True)
+    need(not worker or cfg.get("guard"), "入口模式已变更，已停止。")
     if cfg.get("guard"):
-        raise SystemExit(asyncio.run(guarded_start(kind, cfg)))
+        with gui_lock(kind):
+            unchanged(kind, cfg)
+            raise SystemExit(asyncio.run(guarded_start(kind, cfg, worker)))
     args, env = application(kind, cfg, cfg["port"])
     print("启动前 CONNECT 和 TLS 通过。应用路径及对话结果仍待核实。", flush=True)
     os.execve(cfg["bin"], args, env)
@@ -787,11 +965,15 @@ def entry_path(kind):
 
 def readiness(kind, cfg=None):
     binary = cfg["bin"] if cfg else program(kind)
+    if kind == "desktop" and sys.platform != "darwin":
+        return "Desktop 试验入口仅支持 macOS。"
+    if kind == "desktop" and not binary:
+        return "未找到标准位置的 Claude.app，请核实官方安装位置。"
     if not binary:
         return ("请先安装官方 Claude Code，或先选择网页版。" if kind == "code"
                 else "请先安装 Chrome、Chromium 或 Edge，或选择已安装的 Claude Code。")
     try:
-        check_app(kind, binary)
+        check_app(kind, binary, signature=False)
         if cfg:
             need(compatible(cfg), "请用对应版本检查启动入口，勿覆盖现有文件。")
             need(Path(cfg["python"]).is_file() and os.access(cfg["python"], os.X_OK)
@@ -804,10 +986,14 @@ def readiness(kind, cfg=None):
 def status(kind=None):
     print(f"SafeClaude {VERSION} · 本机状态 · 离线")
     for key in ((kind,) if kind else HOST):
-        label = "Claude Code" if key == "code" else "独立网页"
+        if not kind and key == "desktop" and sys.platform != "darwin":
+            continue
+        label = LABEL[key]
         print(f"\n{label} · {inspect(key)}")
         live = live_summary(key)
         print("  会话", live)
+        if key == "desktop":
+            print("  只统计本次启动的 Desktop 进程树。连入证据不能证明全部连接都经过入口。")
         if "已阻断" in live:
             print("  保存工作并退出受影响的会话，核实原代理恢复后再打开专用入口。")
         try:
@@ -823,12 +1009,15 @@ def status(kind=None):
                 print("  已有其他启动方式可继续保留。需要新入口时再运行 setup。")
         except (Stop, OSError, ValueError, TypeError, RuntimeError):
             print("  配置待检查，请保留原文件，暂不重新部署。")
-    print("\n仅显示本版守护会话。普通模式、旧版和直接打开的应用不在统计内。未测试公网出口或账号。")
+    print("\n显示可识别的本机守护会话。普通模式、0.2 及更早的启动器、直接打开的应用不在统计内。")
+    print("未测试公网出口或账号。")
 
 
 def doctor():
     print(f"SafeClaude {VERSION} · {platform.system()} · 仅本执行环境 · 离线")
     for kind in HOST:
+        if kind == "desktop" and sys.platform != "darwin":
+            continue
         app = "找到应用" if program(kind) else "未找到支持的应用"
         print(f"{kind}  {app} · {inspect(kind)} · {live_summary(kind)}")
     print("本机 HTTP 端口候选", "有，需核实用途" if local_env_port() else "未得出唯一候选")
@@ -842,12 +1031,17 @@ def doctor():
 
 
 def plan(kind, port, guard=False):
+    need(kind != "desktop" or guard, "Desktop 试验入口仅支持 --guard。")
     old = active(kind)
     require_mode(old, guard)
     print(f"{kind}  {'更新并备份' if old else '新建'} ~/.safeclaude/{kind}/{START}")
     print("仅使用已授权的本地 HTTP 端口。部署、验证和每次启动前通过它检查", HOST[kind], "的 CONNECT 与 TLS。")
-    print("仅子进程及其继承者使用代理变量。" if kind == "code"
-          else "首次启动创建独立浏览器资料目录。该浏览器的其他网页也可能使用此端口。")
+    if kind == "desktop":
+        print("macOS 试验入口，会复用现有 Desktop 资料。部署及启动前核对签名。")
+        print("代理参数可能未覆盖应用、Helper、更新与外部工具。要求强隔离时请保留原方案。")
+    else:
+        print("仅子进程及其继承者使用代理变量。" if kind == "code"
+              else "首次启动创建独立浏览器资料目录。该浏览器的其他网页也可能使用此端口。")
     if guard:
         print("运行中守护 · 建立临时回环端口，仅接受指定域的 HTTPS 隧道。每 30 秒复查。")
         print("故障将中断经此入口的连接，需重启恢复。第三方登录和工具可能受限，不影响外部会话。")
@@ -855,7 +1049,7 @@ def plan(kind, port, guard=False):
         print("仅启动预检，运行中不复查。")
     print("失败不尝试直连。可用 rollback 还原入口。当前尚未写入或联网。")
     need(port_ok(port), "需指定一个已确认归属的端口。")
-    check_app(kind, program(kind))
+    check_app(kind, program(kind), signature=False)
     print("离线预检通过，待确认后执行 apply。")
 
 
@@ -879,12 +1073,15 @@ def setup():
     doctor()
     print("本地向导 · 适用于已有可信 HTTP 入口的电脑。直接回车退出。")
     try:
-        choice = input("仅启动预检 [1] Claude Code [2] 独立网页\n加运行中守护 [3] Claude Code [4] 独立网页  ").strip()
+        mac = " [5] Desktop（试验）" if sys.platform == "darwin" else ""
+        choice = input("仅启动预检 [1] Claude Code [2] 独立网页\n加运行中守护 [3] Claude Code [4] 独立网页"+mac+"  ").strip()
         if not choice:
             return
         kind = {"1": "code", "2": "web", "3": "code", "4": "web"}.get(choice)
-        guard = choice in ("3","4")
-        need(kind, "请选择 1、2、3 或 4。")
+        if choice == "5" and sys.platform == "darwin":
+            kind = "desktop"
+        guard = choice in ("3","4","5")
+        need(kind, "请选择当前系统支持的入口编号。")
         old = active(kind)
         require_mode(old, guard)
         issue = readiness(kind)
@@ -922,9 +1119,16 @@ def menu(install=None):
         if install:
             print("[7] 安装或升级 Claude Code 技能    [8] 安装或升级 Codex 技能")
         if offer_audit:
-            print("[9] 只读检查 Mac 现有配置与本机连接（脱敏）")
+            print("[9] 只读检查 Mac 现有配置与连接线索（浏览器仅检查 BitBrowser 和 AdsPower）")
+        gui = {}
+        if sys.platform == "darwin":
+            print("[D] 启动 Desktop 试验入口    [B] 后台启动 Desktop")
+            gui.update({"d": "desktop", "b":"desktop"})
+        if sys.platform in ("darwin", "linux"):
+            print("[W] 后台启动守护网页")
+            gui["w"] = "web"
         try:
-            choice = input("选择编号，回车退出  ").strip()
+            choice = input("选择编号或字母，回车退出  ").strip().lower()
             if choice in ("", "0"):
                 return
             if choice == "1":
@@ -933,23 +1137,37 @@ def menu(install=None):
                 asyncio.run(asyncio.wait_for(guard_test(), 10))
             elif choice == "3":
                 setup()
-            elif choice in ("4", "5"):
-                kind = "code" if choice == "4" else "web"
+            elif choice in ("4", "5") or choice in gui:
+                kind = gui.get(choice, "code" if choice == "4" else "web")
+                background = choice in ("b","w")
                 cfg = active(kind)
                 need(cfg, "尚无此入口，先选 3 完成配置。")
+                need(not background or cfg.get("guard"), "后台只适用于守护模式。")
                 issue = readiness(kind, cfg)
                 need(not issue, issue)
                 print(inspect(kind), "启动前经指定代理验证 CONNECT 和 TLS，应用随后会联网。")
-                if cfg.get("guard"):
-                    print("守护中每轮间隔约 30 秒，故障会断开本入口连接，请保留此终端。")
+                if kind == "desktop":
+                    print("将打开现有 Claude.app 资料。代理覆盖未验收，请先保存并退出已有实例。")
+                if background:
+                    print("后台每轮间隔约 30 秒复查，故障会断开此入口。正常退出应用后自动结束，不设置自启。")
+                elif cfg.get("guard"):
+                    print("守护中每轮间隔约 30 秒，故障会断开本入口连接。请保留此终端，另开菜单选 1 查看状态。")
                 if input("输入 yes 启动  ").strip() == "yes":
-                    start(kind)
+                    if background:
+                        background_start(kind)
+                    else:
+                        start(kind)
             elif choice == "6":
-                kind = {"1": "code", "2": "web"}.get(input("撤回哪个入口？[1] Code [2] 网页，回车取消  ").strip())
+                targets = {"1": "code", "2": "web"}
+                if sys.platform == "darwin":
+                    targets["3"] = "desktop"
+                options = " ".join("["+n+"] "+LABEL[k] for n,k in targets.items())
+                kind = targets.get(input("撤回哪个入口？"+options+"，回车取消  ").strip())
                 if not kind:
                     continue
                 cfg = active(kind)
                 need(cfg, "尚无此入口，无需撤回。")
+                print("撤回不会停止正在运行的会话。请先完全退出应用。")
                 print("将恢复上版入口，保护模式可能改变。" if cfg["prev"] else "将停用首次部署的入口。")
                 if input("保存工作并退出该会话后，输入 yes 撤回  ").strip() == "yes":
                     print(rollback(kind))
@@ -991,6 +1209,10 @@ def main():
         if name in ("plan", "apply"):
             sub.add_argument("--guard", action="store_true", help="开启会话守护，复查失败时阻断该入口")
             sub.add_argument("--port", required=True, help="本机 HTTP 端口号，或 env 表示已确认的唯一环境端口")
+        if name == "start":
+            modes = sub.add_mutually_exclusive_group()
+            modes.add_argument("--background", action="store_true", help="在后台守护图形会话，应用退出后结束")
+            modes.add_argument("--session-worker", action="store_true", help=argparse.SUPPRESS)
         if name in ("apply", "rollback"):
             sub.add_argument("--confirm", action="store_true", required=True)
     opt = parser.parse_args()
@@ -1017,7 +1239,17 @@ def main():
         mode = "运行中守护" if cfg.get("guard") else "仅启动预检"
         print(mode + " · 入口文件、CONNECT 与 TLS 通过，实际应用出口与运行中保护未测。")
     elif opt.op == "start":
-        start(opt.kind)
+        if opt.background:
+            background_start(opt.kind)
+        elif opt.session_worker:
+            try:
+                start(opt.kind, worker=True)
+            except Stop as err:
+                sys.stdout.buffer.write(("STOP "+str(err)+"\n").encode("utf-8"))
+                sys.stdout.buffer.flush()
+                raise SystemExit(1)
+        else:
+            start(opt.kind)
     elif opt.op == "rollback":
         print(rollback(opt.kind))
     else:

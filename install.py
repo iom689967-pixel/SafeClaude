@@ -34,6 +34,12 @@ V2_DIGESTS = (
     "1b2fe03b506604678d808ff887e9c0d4d9bdd3c78be08440beaded75e380f275",
     "1f491d5617390c7a8fa673e1011a2dc62bd9ebdf4b000400b19d044702ee56e2",
 )
+V3_DIGESTS = (
+    "e523f653af050720a4afe1f05fc8646598d79961211ce29fee991f3848e34e99",
+    "adfebcc7d86358e4d2c512e756dffcb92d24bce9b96118ed6301fb1aca5ec9dc",
+    "869b548f3c9fa339a6c04550a8b65018ee03d0beab69a41f102aa43fb14d8635",
+    "b80b00f16a9b4bd3628b6d877a1ed58c7e50bb37d39d1627143b642c9bc4dcf8",
+) + V2_DIGESTS[4:]
 
 
 def refuse(condition):
@@ -77,7 +83,7 @@ def main():
     cli = argparse.ArgumentParser(description="安装、检查或停用 SafeClaude。安装本身不联网。", allow_abbrev=False)
     cli.add_argument("--target", choices=("claude", "codex"), default="claude")
     opt = cli.add_mutually_exclusive_group()
-    opt.add_argument("--upgrade", action="store_true", help="仅从未改动的 0.1.0 或 0.2.0 升级，保留旧版")
+    opt.add_argument("--upgrade", action="store_true", help="仅从未改动的 0.1.0、0.2.0 或 0.3.0 升级，保留旧版")
     opt.add_argument("--menu", action="store_true", help="打开本机交互菜单，等待选择")
     opt.add_argument("--check", action="store_true", help="只对比已安装文件")
     opt.add_argument("--disable", action="store_true", help="将现有安装移入个人归档")
@@ -114,10 +120,10 @@ def manage(args):
         saved = collect(dest, True)
         is_first = set(saved) == set(FIRST) and tuple(
             hashlib.sha256(saved[name]).hexdigest() for name in FIRST) == FIRST_DIGESTS
-        is_second = set(saved) == set(FILES) and tuple(
-            hashlib.sha256(saved[name]).hexdigest() for name in FILES) == V2_DIGESTS
-        if saved != data and not (args.upgrade and (is_first or is_second)):
-            sys.exit("已有同名目录且文件不同。原版 0.1.0、0.2.0 可加 --upgrade。手工修改须先保留，未覆盖。")
+        known = set(saved) == set(FILES) and tuple(
+            hashlib.sha256(saved[name]).hexdigest() for name in FILES) in (V2_DIGESTS, V3_DIGESTS)
+        if saved != data and not (args.upgrade and (is_first or known)):
+            sys.exit("已有同名目录且文件不同。原版 0.1.0、0.2.0 或 0.3.0 可加 --upgrade。手工修改须先保留，未覆盖。")
         if saved == data and not args.disable:
             print("本版已安装，文件一致。")
             return

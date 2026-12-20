@@ -1,6 +1,6 @@
 ---
 name: safeclaude
-description: "SafeClaude 本地网络提取、安装引导、守护状态查询、部署与验收。已有 Mac 网络配置、只读复核、检查串线或重复部署、提取脱敏使用方法、询问防封时优先核实当前状态。用户想复现 Claude 使用环境、把 Claude Code 或网页与日常代理分开、检查本地 HTTP 代理冲突、生成 Clash Verge Rev 测试配置、验证启动拦截、运行中守护、断网模拟或撤回 SafeClaude 配置时使用。适用于 macOS、Linux 及原生 Windows 的本地会话。"
+description: "SafeClaude 本地网络提取、安装引导、macOS Desktop 试验启动、图形会话后台守护、状态查询与回滚。已有 Mac 网络配置、只读复核、检查串线或重复部署、提取脱敏使用方法、询问防封时优先核实当前状态。用户想复现 Claude 使用环境、把 Claude Code 或网页与日常代理分开、检查本地 HTTP 代理冲突、生成 Clash Verge Rev 测试配置、验证启动拦截、运行中守护、断网模拟或撤回 SafeClaude 配置时使用。适用于 macOS、Linux 及原生 Windows 的本地会话。"
 ---
 
 # SafeClaude
@@ -10,7 +10,7 @@ description: "SafeClaude 本地网络提取、安装引导、守护状态查询�
 ## 首次使用与状态
 
 - 首次使用时，源码包里的 `Start.command`（macOS）或 `Start.cmd`（Windows）可打开菜单，也可在项目根目录运行 `python3 -I -B install.py --menu`。已安装的技能用 `SC menu`，没有安装选项。用户只问状态就直接执行单项查询，无需打开菜单。不要在非交互终端替用户输入确认词。
-- 问“守护还在吗”“入口配好没”“现在是否阻断”时，优先执行 `SC status`，可追加 `code` 或 `web`。离线只读，无需账号和代理。见[状态解释](references/checks.md#识别当前状态)。把已部署的模式与当前守护会话分开说明。普通模式、0.2.0 及更早的启动器、Desktop 和绕开启动器的应用不在会话统计中。
+- 问“守护还在吗”“入口配好没”“现在是否阻断”时，优先执行 `SC status`，可追加 `code`、`web` 或 `desktop`。离线只读，无需账号和代理。见[状态解释](references/checks.md#识别当前状态)。把已部署的模式与当前守护会话分开说明。普通模式、0.2.0 及更早的启动器和绕开启动器的应用不在会话统计中。
 - 旧版升级只替换技能文件，已部署的启动器原样保留。需要启用新版会话状态时先保存工作并退出对应会话，按原模式与已确认的端口预览更新，得到授权才执行。不要仅为显示状态而覆盖原入口。
 
 ## 仅做模拟演练
@@ -35,13 +35,21 @@ description: "SafeClaude 本地网络提取、安装引导、守护状态查询�
 
 普通模式仅做启动预检。用户要求运行中保护、故障时断开连接或模拟测试时，先读[会话守护](references/checks.md#会话守护)。演练按前述专门流程执行。
 
-对新部署且明确要运行中保护的 code 或 web，在下方 plan 和 apply 命令同时追加 `--guard`。先说明域名范围、每 30 秒经代理联网复核、可能中断工作和需要手动重启。只有获授权后才部署。保留守护终端。切勿把守护自动切回普通模式。已有受控启动器、代理例外或守护时，先复核差异，不自动叠加。Desktop 不使用这个模块。
+对新部署且明确要运行中保护的 code 或 web，在下方 plan 和 apply 命令同时追加 `--guard`。先说明域名范围、每 30 秒经代理联网复核、可能中断工作和需要手动重启。只有获授权后才部署。前台模式保留守护终端。切勿把守护自动切回普通模式。已有受控启动器、代理例外或守护时，先复核差异，不自动叠加。Desktop 仅在 macOS 提供试验入口，必须使用守护模式。
+
+## Mac Desktop 与图形应用后台模式
+
+先读[试验范围与后台生命周期](references/checks.md#桌面试验入口与后台模式)。使用 `SC status desktop` 只读检查。若已有正常的专用启动器，保留原方案，不自动部署。用户明确要求新部署时，先说明会使用现有应用资料、启动前校验签名、第三方登录可能受限、尚未完成实机验收。Desktop 可能忽略代理参数，不适合要求全局强隔离的场景。
+
+- 选 `desktop` 时，plan 和 apply 必须同时带 `--guard`。先经授权核实可信本机端口。验证、撤销和报告与下方流程相同。启动前先由用户保存并正常退出旧实例，不能自动结束进程。
+- 仅在用户明确要求打开应用时运行 `SC start desktop`。用户同时明确要求后台时才用 `SC start desktop --background`，守护网页可用 `SC start web --background`。仅针对本次图形会话，正常退出应用后自动结束。未要求时不启动应用、不写入登录项。
+- 报告时区分后台任务已启动、实见进程树连接、实际出口及故障时全路径阻断。没有证据的项目保留未测。模拟断线只验本地入口。
 
 ## 按目标执行
 
-1. 终端选 `code`，独立 Chrome、Chromium 或 Edge 选 `web`。二者分别处理。Desktop、缺专用入口、需要复核九项结果时先读 [验收与可选配置](references/checks.md)。本工具不提供 Desktop 会话守护，只有 macOS 实验规则。没有可用入口时先报告缺口，不擅自使用日常代理。
+1. 终端选 `code`，独立 Chrome、Chromium 或 Edge 选 `web`。二者分别处理。Desktop、缺专用入口、需要复核九项结果时先读 [验收与可选配置](references/checks.md)。Desktop 试验入口和 Clash 测试规则是独立选项，不自动叠加。没有可用入口时先报告缺口，不擅自使用日常代理。
 2. 用 `SC plan code --port 18791` 预览。将示例入口和端口替换为已确认的值，只接受 1024–65535 的本机端口。已确认环境里的唯一 HTTP 代理正是指定入口时可用 `--port env`。不得仅据候选存在自动选用。不要在聊天中索取 URL、密码或令牌。
-3. 说明将新建或替换的入口、应用范围和网络动作。每次 apply、verify、start 只经指定回环端口向 code 的 api.anthropic.com 或 web 的 claude.ai 做 CONNECT 和 TLS 检查。代理能看到目标域名。启动后应用会正常联网。Code 的子进程可能继承变量，Web 会创建单独浏览器资料。尊重受管网络策略。只有用户明确授权这些改动后才执行 `SC apply code --port 18791 --confirm`。只改 `~/.safeclaude/`，不改全局网络或 Claude 原配置。
-4. apply 成功已做连接预检和落盘校验。需要复核已有入口时执行 `SC verify code`。失败时停止并解释错误，不关闭证书验证、不切直连、不私自重配。只在用户明确要求启动时执行 `SC start code` 或 `SC start web`。不要从正在运行的 Claude Code 嵌套开启交互式 Code。给出独立终端的启动入口，macOS/Linux 为 `~/.safeclaude/code/start.command`，Windows 为 `%USERPROFILE%\.safeclaude\code\start.cmd`。网页用 web 替代 code。直接打开原应用不经过这些检查。
+3. 说明将新建或替换的入口、应用范围和网络动作。每次 apply、verify、start 只经指定回环端口向 code 的 api.anthropic.com 或 web、desktop 的 claude.ai 做 CONNECT 和 TLS 检查。代理能看到目标域名。启动后应用会正常联网。Code 的子进程可能继承变量，Web 会创建单独浏览器资料。尊重受管网络策略。只有用户明确授权这些改动后才执行 `SC apply code --port 18791 --confirm`。只改 `~/.safeclaude/`，不改全局网络或 Claude 原配置。
+4. apply 成功已做连接预检和落盘校验。需要复核已有入口时执行 `SC verify code`。失败时停止并解释错误，不关闭证书验证、不切直连、不私自重配。只在用户明确要求启动时执行 `SC start code` 或 `SC start web`。不要从正在运行的 Claude Code 嵌套开启交互式 Code。给出独立终端的启动入口，macOS/Linux 为 `~/.safeclaude/code/start.command`，Windows 为 `%USERPROFILE%\.safeclaude\code\start.cmd`。网页用 web 替代 code，Mac 桌面试验入口用 desktop。直接打开原应用不经过这些检查。
 5. 需要撤销且获授权时先让用户保存工作并正常退出目标会话，再执行 `SC rollback code --confirm`。首次部署回退会停用入口，多次部署回退一版。保留归档与浏览器资料，不清空用户数据。已运行的进程不会随之退出。若安装后验收不通过，恢复本次真实改动，幂等无改动时不要回退旧版。
 6. 需要记录时执行 `SC report code`，按验收说明补齐证据。用中文报告做了什么、实际验证了什么、还缺什么、如何启动和撤回。绝不把 TLS 成功写成已登录、已验证最终出口或运行中强制断网。

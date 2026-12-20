@@ -1,4 +1,4 @@
-# SafeClaude Skill 0.3.0 · 试用版
+# SafeClaude Skill 0.4.0 · 试用版
 
 [回到首页](../README.md) · [查看 Skill](../skills/safeclaude/SKILL.md) · [查看本机脚本](../skills/safeclaude/scripts/safeclaude.py) · [下载源码](https://github.com/iom689967-pixel/SafeClaude/archive/refs/heads/main.zip)
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | Claude Code 终端 | 检查常用配置冲突，为新进程设置 HTTP 和 HTTPS 代理 | 官方命令行程序、单独确认的端口。外部工具也可能继承变量 |
 | Claude 网页版 | 用专用资料目录和单一代理启动 Chrome、Chromium 或 Edge | 已安装受支持浏览器。新资料需要本人登录，其他网页也可能使用该端口 |
-| Mac 上的 Claude Desktop | 可为 Clash Verge Rev 测试副本生成进程规则 | 已有 Mihomo 环境，必须在实机核对。本工具不提供 Desktop 会话守护或系统级断网保护 |
+| Mac 上的 Claude Desktop | 可用试验启动入口、前后台会话守护和连接观察 | 需已安装的官方应用，尚待实机验收。不能证明全部流量都经过入口 |
 
 ## 已有配置的 Mac，先只读复核
 
@@ -38,7 +38,7 @@ python3 -I -B skills/safeclaude/scripts/audit_mac.py
 python3 -I -B skills/safeclaude/scripts/safeclaude.py status
 ```
 
-最后加 `code` 或 `web` 可只查一个入口。已配置表示启动文件存在。守护运行中表示本版会话持有锁且最近状态有效。已阻断时先保存工作，退出该会话，核对原代理后重新启动。普通模式、旧版启动器和未从此工具启动的应用不会被算作活跃守护。详见[状态说明](../skills/safeclaude/references/checks.md#识别当前状态)。
+最后加 `code`、`web` 或 `desktop` 可只查一个入口。已配置表示启动文件存在。守护运行中表示本版会话持有锁且最近状态有效。已阻断时先保存工作，退出该会话，核对原代理后重新启动。普通模式、0.2.0 及更早的启动器和未从此工具启动的应用不会被算作活跃守护。详见[状态说明](../skills/safeclaude/references/checks.md#识别当前状态)。
 
 ## 第一次使用
 
@@ -60,7 +60,7 @@ python3 -I -B install.py
 
 使用本机 Codex 时改用 `python3 -I -B install.py --target codex`，然后输入 `$safeclaude 检查本机 Claude 网络配置`。两种安装互相独立。云端工作区的检查结果只能说明云端环境。
 
-安装器会把七个文件复制到个人目录 `~/.claude/skills/safeclaude` 或 `~/.agents/skills/safeclaude`。重复安装相同版本没有副作用。从未经修改的 0.1.0 或 0.2.0 升级时用 `python3 -I -B install.py --upgrade`，旧文件会归档。手工改动的目录会保留。升级不触碰任何已部署入口。要让旧启动器也显示会话状态，先保存并退出对应应用，再选 3 按原有端口和保护模式更新启动入口，核对预览后确认。仅为查看状态无需覆盖旧入口。加上 `--check` 只检查文件，加上 `--disable` 将相同版本移入个人归档，已部署的应用入口单独撤回。
+安装器会把七个文件复制到个人目录 `~/.claude/skills/safeclaude` 或 `~/.agents/skills/safeclaude`。重复安装相同版本没有副作用。从未经修改的 0.1.0、0.2.0 或 0.3.0 升级时用 `python3 -I -B install.py --upgrade`，旧文件会归档。手工改动的目录会保留。升级不触碰任何已部署入口。要让旧启动器也显示会话状态，先保存并退出对应应用，再选 3 按原有端口和保护模式更新启动入口，核对预览后确认。仅为查看状态无需覆盖旧入口。加上 `--check` 只检查文件，加上 `--disable` 将相同版本移入个人归档，已部署的应用入口单独撤回。
 
 ### 方式二 · 还没法使用 Claude Code
 
@@ -82,6 +82,19 @@ python3 -I -B skills/safeclaude/scripts/safeclaude.py setup
 
 Mac 访达按 ⇧⌘G，输入 `~/.safeclaude`。终端用户建议在要工作的项目目录执行启动命令。Code 使用启动时的当前目录，不从正在运行的 Code 会话嵌套启动。
 
+## Mac Desktop 试验入口
+
+**尚未通过真实 Mac 的应用验收。** 已有正常运行的专用启动器时，请先用菜单 9 检查，保留原设置。该功能只适用于获授权的环境。需要系统级强制隔离的用户请勿依赖本入口。
+
+1. 在 Mac 菜单选 **3 → 5**，选择已确认归属的本机 HTTP 代理。先看预览，输入 yes 才会部署。工具识别系统或个人 Applications 目录里的 Claude.app，核对签名和应用身份，验证入口后写入专用启动文件。
+2. 保存工作，正常退出原有 Claude Desktop。**D** 在前台启动，**B** 在后台启动。两者都沿用应用现有资料。检测到旧实例、Helper 或无法确认状态时会拒绝重复启动。不会强退应用或改写系统代理。
+3. 选 **1** 查看 SafeClaude 会话。D 前台运行会占用当前终端，另开菜单选 1 即可。其他启动器的线索请看选项 9，其中的浏览器识别限 BitBrowser 和 AdsPower。看到“曾观察到 Desktop 连入”表示本机采样发现启动的主进程或子进程曾连接该入口。“未确认”也可能是空闲或短连接。两者都不能证明公网出口和所有网络路径。
+4. 后台守护确认启动后可关闭菜单终端。在应用中保存工作，按 **⌘Q** 完全退出，再选 **1** 确认会话消失。关闭窗口未必会退出应用。需要撤回配置时才选 **6 → 3**，这个操作不会停止仍在运行的会话。
+
+守护网页在 macOS 或 Linux 可选 **W** 后台启动。后台按本次会话工作，不创建系统服务和登录项，不自动恢复被阻断的会话。交互式 Claude Code 保留前台使用。命令行也可用 `start desktop --background` 或 `start web --background`。请从[命令与撤回步骤](../skills/safeclaude/references/checks.md#桌面试验入口与后台模式)查看完整条件。
+
+[Electron 代理参数说明](https://www.electronjs.org/docs/latest/api/command-line-switches#--proxy-serveraddressport)描述的是遵守该参数的 HTTP、HTTPS 和 WebSocket 请求。Claude Desktop 的扩展、更新、Cowork 和其他子进程可能独立联网。本项目无法确认每个版本对参数的支持。另见[官方 Mac 部署说明](https://support.claude.com/en/articles/12611117-deploy-claude-desktop-for-macos)和[Apple 签名核验说明](https://developer.apple.com/library/archive/technotes/tn2206/)。
+
 ## 会话守护
 
 **首次使用建议先演练。** 下面的命令只使用本机临时端口和模拟数据，检查正常传输、故障时断开、拒绝新请求和重新建立入口。不修改现有配置，也不会发出外网请求。
@@ -96,12 +109,12 @@ python3 -I -B skills/safeclaude/scripts/safeclaude.py guard-test
 python3 -I -B skills/safeclaude/scripts/safeclaude.py plan code --port 18791 --guard
 ```
 
-确认接受下一段列出的范围和影响后，才把 `plan` 换成 `apply` 并在末尾加 `--confirm`。同一入口已有守护时，不能用普通模式直接覆盖。启动后保留终端窗口。
+确认接受下一段列出的范围和影响后，才把 `plan` 换成 `apply` 并在末尾加 `--confirm`。同一入口已有守护时，不能用普通模式直接覆盖。前台守护时保留终端窗口。
 
 - 入口只转发发往 claude.ai、anthropic.com、claude.com、claudeusercontent.com 及其子域的 TCP 443 隧道，目标以 CONNECT 请求为准。仅在可信单用户环境使用。网页会新建守护专用资料，可能需要重新登录。第三方登录、插件和联网工具可能受限。
 - 启动前和运行中都检查 CONNECT 与 TLS。每轮结束约 30 秒后再次复查。上游建立隧道失败或检查失败，会关闭经过这个临时入口的现有连接，阻止新的转发。检测有延迟，已发出的数据无法撤回。
 - 上游恢复后仍保持阻断。保存工作，退出该会话，核实原代理恢复后从专用入口重新打开。无须结束其他应用或变更系统代理。已有的出口核对或更严格的保护条件应保留。
-- 限制仅作用于本入口。直接启动的程序、忽略代理的连接、其他服务和 UDP 不在覆盖范围内。守护不检测公网地址是否变化，也不支持 Desktop。详见[范围和恢复](../skills/safeclaude/references/checks.md#会话守护)。
+- 限制仅作用于本入口。直接启动的程序、忽略代理的连接、其他服务和 UDP 不在覆盖范围内。守护不检测公网地址是否变化，也不能强制应用的所有请求使用代理。详见[范围和恢复](../skills/safeclaude/references/checks.md#会话守护)。
 
 ## 它检查到哪一步
 
@@ -124,7 +137,7 @@ python3 -I -B skills/safeclaude/scripts/safeclaude.py rollback code --confirm
 
 ## 验证范围
 
-在 Linux 临时用户目录，用合成的 Mac 设置、连接快照、本地模拟代理、一次性证书和替身应用验证。测试覆盖安装和停用、授权取消、端口拒绝、证书不可信、两入口隔离、配置冲突、异常回滚和报告脱敏。另有一次约 30 秒的演练，检查定时复核失败时旧连接关闭、新连接受阻、另一入口仍可用和重建恢复。JavaScript 测试检查生成的规则和冲突拒绝。菜单、升级、会话状态与守护在 Linux 隔离环境测试。尚未在真实 Mac、Windows、Claude 会话或 Mihomo 引擎上验收新版启动和守护。没有发出真实 Claude 请求。
+在 Linux 临时用户目录，用合成的 Mac 设置、连接快照、本地模拟代理、一次性证书和替身应用验证。测试覆盖安装和停用、授权取消、端口拒绝、证书不可信、两入口隔离、配置冲突、异常回滚和报告脱敏。另有一次约 30 秒的演练，检查定时复核失败时旧连接关闭、新连接受阻、另一入口仍可用和重建恢复。JavaScript 测试检查生成的规则和冲突拒绝。菜单、升级、会话状态与守护在 Linux 隔离环境测试。后台网页用替身进程验证菜单退出、连接拒绝和退出清理。Mac 签名、进程树与套接字归属用模拟数据测试。尚未在真实 Mac、Windows、Claude 会话或 Mihomo 引擎上验收新版启动和守护。没有发出真实 Claude 请求。
 
 开发者可在 Linux 上用 Python 3.9+、OpenSSL 3 和 Node.js 18+ 运行。
 
